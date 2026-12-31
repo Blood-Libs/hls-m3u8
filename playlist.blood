@@ -1,0 +1,936 @@
+/// Owned RFC 8216 + Low-Latency HLS (LL-HLS) Playlist AST (`Playlist`, `MasterPlaylist`,
+/// `MediaPlaylist`, `VariantStream`, `AlternativeMedia`, `SessionData`, `SessionKey`,
+/// `ContentSteering`, `MediaSegment`, `Key`, `Map`, `DateRange`, `ServerControl`,
+/// `PartInf`, `Part`, `PreloadHint`, `RenditionReport`, `Skip`, `ExtAttr`, `ExtTag`)
+/// built directly on top of the zero-allocation `MasterStreamIter` and `SegmentIter`.
+namespace hls_m3u8
+
+// ---------------------------------------------------------------------------
+// Generic Extension Attribute & Unknown Tag AST Types
+// ---------------------------------------------------------------------------
+
+/// Preserved RFC 8216 attribute (`NAME=VALUE` or `NAME="VALUE"`) for unknown or `X-*` attributes.
+@derive(Eq, Show)
+pub struct ExtAttr {
+    pub name: str
+    pub value: str
+    pub quoted: bool
+}
+
+/// Clone an `ExtAttr`.
+pub fn ExtAttr.clone_attr(a: ExtAttr) -> ExtAttr {
+    ExtAttr { name: a.name.clone(), value: a.value.clone(), quoted: a.quoted }
+}
+
+/// Preserved unrecognized `#EXT-<tag>[:<rest>]` tag.
+@derive(Eq, Show)
+pub struct ExtTag {
+    pub tag: str
+    pub rest: Option<str>
+}
+
+// ---------------------------------------------------------------------------
+// Owned Enumerations
+// ---------------------------------------------------------------------------
+
+/// Owned `HDCP-LEVEL` attribute value.
+@derive(Eq, Show)
+pub enum HdcpLevel {
+    None
+    Type0
+    Type1
+    Other(str)
+}
+
+/// Owned `CLOSED-CAPTIONS` attribute value.
+@derive(Eq, Show)
+pub enum ClosedCaptionGroupId {
+    None
+    GroupId(str)
+    Other(str)
+}
+
+/// Owned `#EXT-X-MEDIA` `TYPE` value.
+@derive(Eq, Show)
+pub enum AlternativeMediaType {
+    Audio
+    Video
+    Subtitles
+    ClosedCaptions
+    Other(str)
+}
+
+/// Owned `#EXT-X-MEDIA` `INSTREAM-ID` value.
+@derive(Eq, Show)
+pub enum InstreamId {
+    CC(u8)
+    Service(u8)
+    Other(str)
+}
+
+/// Owned `#EXT-X-KEY` `METHOD` value.
+@derive(Eq, Show)
+pub enum KeyMethod {
+    None
+    Aes128
+    SampleAes
+    SampleAesCtr
+    Other(str)
+}
+
+/// Owned `#EXT-X-PLAYLIST-TYPE` value.
+@derive(Eq, Show)
+pub enum MediaPlaylistType {
+    Event
+    Vod
+    Other(str)
+}
+
+/// Owned LL-HLS `#EXT-X-PRELOAD-HINT` `TYPE` value.
+@derive(Eq, Show)
+pub enum PreloadHintType {
+    Part
+    Map
+    Other(str)
+}
+
+// ---------------------------------------------------------------------------
+// Owned Master Playlist AST Types
+// ---------------------------------------------------------------------------
+
+/// Owned `#EXT-X-KEY` (RFC 8216 Section 4.3.2.4).
+@derive(Eq, Show)
+pub struct Key {
+    pub method: KeyMethod
+    pub uri: Option<str>
+    pub iv: Option<str>
+    pub keyformat: Option<str>
+    pub keyformatversions: Option<str>
+}
+
+/// Clone a `Key`.
+pub fn Key.clone_key(k: Key) -> Key {
+    let m: KeyMethod = match k.method {
+        .None => .None,
+        .Aes128 => .Aes128,
+        .SampleAes => .SampleAes,
+        .SampleAesCtr => .SampleAesCtr,
+        .Other(s) => .Other(s.clone()),
+    }
+    Key {
+        method: m,
+        uri: match k.uri { .Some(s) => .Some(s.clone()), .None => .None },
+        iv: match k.iv { .Some(s) => .Some(s.clone()), .None => .None },
+        keyformat: match k.keyformat { .Some(s) => .Some(s.clone()), .None => .None },
+        keyformatversions: match k.keyformatversions { .Some(s) => .Some(s.clone()), .None => .None },
+    }
+}
+
+/// Owned `#EXT-X-MAP` (RFC 8216 Section 4.3.2.5).
+@derive(Eq, Show)
+pub struct Map {
+    pub uri: str
+    pub byte_range: Option<ByteRange>
+    pub other_attributes: Vec<ExtAttr>
+}
+
+/// Clone a `Map`.
+pub fn Map.clone_map(m: Map) -> Map {
+    let attrs: Vec<ExtAttr> = Vec.with_capacity<ExtAttr>(m.other_attributes.len())
+    let i: u64 = 0u64
+    while i < m.other_attributes.len() {
+        attrs.push(m.other_attributes[i].clone_attr())
+        i += 1u64
+    }
+    Map { uri: m.uri.clone(), byte_range: m.byte_range, other_attributes: attrs }
+}
+
+/// Owned `#EXT-X-STREAM-INF` / `#EXT-X-I-FRAME-STREAM-INF`.
+@derive(Eq, Show)
+pub struct VariantStream {
+    pub is_i_frame: bool
+    pub uri: str
+    pub bandwidth: u64
+    pub average_bandwidth: Option<u64>
+    pub codecs: Option<str>
+    pub resolution: Option<Resolution>
+    pub frame_rate: Option<f64>
+    pub hdcp_level: Option<HdcpLevel>
+    pub audio: Option<str>
+    pub video: Option<str>
+    pub subtitles: Option<str>
+    pub closed_captions: Option<ClosedCaptionGroupId>
+    pub pathway_id: Option<str>
+    pub other_attributes: Vec<ExtAttr>
+}
+
+/// Construct a minimal `VariantStream` with mandatory `bandwidth` and `uri`.
+pub fn VariantStream.new(uri: str, bandwidth: u64) -> VariantStream {
+    VariantStream {
+        is_i_frame: false,
+        uri: uri.clone(),
+        bandwidth,
+        average_bandwidth: .None,
+        codecs: .None,
+        resolution: .None,
+        frame_rate: .None,
+        hdcp_level: .None,
+        audio: .None,
+        video: .None,
+        subtitles: .None,
+        closed_captions: .None,
+        pathway_id: .None,
+        other_attributes: [],
+    }
+}
+
+/// Owned `#EXT-X-MEDIA` rendition (RFC 8216 Section 4.3.4.1).
+@derive(Eq, Show)
+pub struct AlternativeMedia {
+    pub media_type: AlternativeMediaType
+    pub uri: Option<str>
+    pub group_id: str
+    pub language: Option<str>
+    pub assoc_language: Option<str>
+    pub name: str
+    pub default: bool
+    pub autoselect: bool
+    pub forced: bool
+    pub instream_id: Option<InstreamId>
+    pub characteristics: Option<str>
+    pub channels: Option<str>
+    pub other_attributes: Vec<ExtAttr>
+}
+
+/// Construct a minimal `AlternativeMedia` with mandatory `media_type`, `group_id`, and `name`.
+pub fn AlternativeMedia.new(
+    media_type: AlternativeMediaType,
+    group_id: str,
+    name: str,
+) -> AlternativeMedia {
+    let mt: AlternativeMediaType = match media_type {
+        .Audio => .Audio,
+        .Video => .Video,
+        .Subtitles => .Subtitles,
+        .ClosedCaptions => .ClosedCaptions,
+        .Other(s) => .Other(s.clone()),
+    }
+    AlternativeMedia {
+        media_type: mt,
+        uri: .None,
+        group_id: group_id.clone(),
+        language: .None,
+        assoc_language: .None,
+        name: name.clone(),
+        default: false,
+        autoselect: false,
+        forced: false,
+        instream_id: .None,
+        characteristics: .None,
+        channels: .None,
+        other_attributes: [],
+    }
+}
+
+/// Value or URI field on `#EXT-X-SESSION-DATA`.
+@derive(Eq, Show)
+pub enum SessionDataField {
+    Value(str)
+    Uri(str)
+}
+
+/// Owned `#EXT-X-SESSION-DATA` (RFC 8216 Section 4.3.4.4).
+@derive(Eq, Show)
+pub struct SessionData {
+    pub data_id: str
+    pub field: SessionDataField
+    pub language: Option<str>
+    pub format: Option<str>
+    pub other_attributes: Vec<ExtAttr>
+}
+
+/// Owned `#EXT-X-SESSION-KEY` (RFC 8216 Section 4.3.4.5).
+@derive(Eq, Show)
+pub struct SessionKey {
+    pub key: Key
+}
+
+/// Owned `#EXT-X-CONTENT-STEERING`.
+@derive(Eq, Show)
+pub struct ContentSteering {
+    pub server_uri: str
+    pub pathway_id: Option<str>
+}
+
+/// Complete owned RFC 8216 Master / Multivariant Playlist.
+@derive(Eq, Show)
+pub struct MasterPlaylist {
+    pub version: Option<u32>
+    pub variants: Vec<VariantStream>
+    pub alternatives: Vec<AlternativeMedia>
+    pub session_data: Vec<SessionData>
+    pub session_key: Vec<SessionKey>
+    pub content_steering: Option<ContentSteering>
+    pub start: Option<Start>
+    pub independent_segments: bool
+    pub unknown_tags: Vec<ExtTag>
+}
+
+/// Construct an empty `MasterPlaylist`.
+pub fn MasterPlaylist.empty() -> MasterPlaylist {
+    MasterPlaylist {
+        version: .None,
+        variants: [],
+        alternatives: [],
+        session_data: [],
+        session_key: [],
+        content_steering: .None,
+        start: .None,
+        independent_segments: false,
+        unknown_tags: [],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Owned Media Playlist & LL-HLS AST Types
+// ---------------------------------------------------------------------------
+
+/// Owned `#EXT-X-DATERANGE` (RFC 8216 Section 4.3.2.7).
+@derive(Eq, Show)
+pub struct DateRange {
+    pub id: str
+    pub class: Option<str>
+    pub start_date: IsoDateTime
+    pub end_date: Option<IsoDateTime>
+    pub duration: Option<f64>
+    pub planned_duration: Option<f64>
+    pub scte35_cmd: Option<str>
+    pub scte35_out: Option<str>
+    pub scte35_in: Option<str>
+    pub end_on_next: bool
+    pub x_prefixed: Vec<ExtAttr>
+    pub other_attributes: Vec<ExtAttr>
+}
+
+/// Owned LL-HLS `#EXT-X-SERVER-CONTROL`.
+@derive(Copy, Eq, Show)
+pub struct ServerControl {
+    pub can_skip_until: Option<f64>
+    pub can_skip_dateranges: bool
+    pub hold_back: Option<f64>
+    pub part_hold_back: Option<f64>
+    pub can_block_reload: bool
+}
+
+/// Owned LL-HLS `#EXT-X-PART-INF`.
+@derive(Copy, Eq, Show)
+pub struct PartInf {
+    pub part_target: f64
+}
+
+/// Owned LL-HLS `#EXT-X-PART`.
+@derive(Eq, Show)
+pub struct Part {
+    pub uri: str
+    pub duration: f64
+    pub independent: bool
+    pub byte_range: Option<ByteRange>
+    pub gap: bool
+}
+
+/// Owned LL-HLS `#EXT-X-PRELOAD-HINT`.
+@derive(Eq, Show)
+pub struct PreloadHint {
+    pub hint_type: PreloadHintType
+    pub uri: str
+    pub byte_range_start: Option<u64>
+    pub byte_range_length: Option<u64>
+}
+
+/// Owned LL-HLS `#EXT-X-RENDITION-REPORT`.
+@derive(Eq, Show)
+pub struct RenditionReport {
+    pub uri: str
+    pub last_msn: Option<u64>
+    pub last_part: Option<u64>
+}
+
+/// Owned LL-HLS `#EXT-X-SKIP`.
+@derive(Eq, Show)
+pub struct Skip {
+    pub skipped_segments: u64
+    pub recently_removed_dateranges: Option<str>
+}
+
+/// Owned RFC 8216 + LL-HLS Media Segment.
+@derive(Eq, Show)
+pub struct MediaSegment {
+    pub media_sequence: u64
+    pub uri: str
+    pub duration: f64
+    pub duration_f32: f32
+    pub title: Option<str>
+    pub byte_range: Option<ByteRange>
+    pub discontinuity: bool
+    pub gap: bool
+    pub bitrate: Option<u64>
+    pub key: Option<Key>
+    pub map: Option<Map>
+    pub program_date_time: Option<IsoDateTime>
+    pub daterange: Option<DateRange>
+    pub parts: Vec<Part>
+    pub unknown_tags: Vec<ExtTag>
+}
+
+/// Construct a minimal `MediaSegment` with `uri` and `duration`.
+pub fn MediaSegment.new(uri: str, duration: f64) -> MediaSegment {
+    MediaSegment {
+        media_sequence: 0u64,
+        uri: uri.clone(),
+        duration,
+        duration_f32: duration.to_f32(),
+        title: .None,
+        byte_range: .None,
+        discontinuity: false,
+        gap: false,
+        bitrate: .None,
+        key: .None,
+        map: .None,
+        program_date_time: .None,
+        daterange: .None,
+        parts: [],
+        unknown_tags: [],
+    }
+}
+
+/// Complete owned RFC 8216 + LL-HLS Media Playlist.
+@derive(Eq, Show)
+pub struct MediaPlaylist {
+    pub version: Option<u32>
+    pub target_duration: u64
+    pub media_sequence: u64
+    pub discontinuity_sequence: u64
+    pub end_list: bool
+    pub playlist_type: Option<MediaPlaylistType>
+    pub i_frames_only: bool
+    pub start: Option<Start>
+    pub independent_segments: bool
+    pub server_control: Option<ServerControl>
+    pub part_inf: Option<PartInf>
+    pub skip: Option<Skip>
+    pub segments: Vec<MediaSegment>
+    /// LL-HLS `#EXT-X-PART` entries trailing after the last full Media Segment.
+    pub trailing_parts: Vec<Part>
+    /// LL-HLS `#EXT-X-PRELOAD-HINT` directives.
+    pub preload_hints: Vec<PreloadHint>
+    /// LL-HLS `#EXT-X-RENDITION-REPORT` directives.
+    pub rendition_reports: Vec<RenditionReport>
+    /// Trailing or extra `#EXT-X-DATERANGE` tags not attached to a single segment.
+    pub dateranges: Vec<DateRange>
+    /// Unrecognized `#EXT-` tags at playlist level.
+    pub unknown_tags: Vec<ExtTag>
+}
+
+/// Construct an empty `MediaPlaylist`.
+pub fn MediaPlaylist.empty(target_duration: u64) -> MediaPlaylist {
+    MediaPlaylist {
+        version: .None,
+        target_duration,
+        media_sequence: 0u64,
+        discontinuity_sequence: 0u64,
+        end_list: false,
+        playlist_type: .None,
+        i_frames_only: false,
+        start: .None,
+        independent_segments: false,
+        server_control: .None,
+        part_inf: .None,
+        skip: .None,
+        segments: [],
+        trailing_parts: [],
+        preload_hints: [],
+        rendition_reports: [],
+        dateranges: [],
+        unknown_tags: [],
+    }
+}
+
+/// Sum of all Media Segment durations in `pl` (seconds).
+pub fn MediaPlaylist.total_duration(pl: MediaPlaylist) -> f64 {
+    let acc: f64 = 0.0
+    let i: u64 = 0u64
+    let n: u64 = pl.segments.len()
+    while i < n {
+        acc += pl.segments[i].duration
+        i += 1u64
+    }
+    acc
+}
+
+/// Resolve the RFC 8216 effective `#EXT-X-KEY` applying to segment `index` (walking backwards
+/// to the most recent `#EXT-X-KEY`; returns `.None` if none or if cleared by `METHOD=NONE`).
+pub fn MediaPlaylist.effective_key_at(pl: MediaPlaylist, index: u64) -> Option<Key> {
+    if index >= pl.segments.len() {
+        return .None
+    }
+    let i: u64 = index + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        if pl.segments[i].key is .Some(k) {
+            if k.method == .None {
+                return .None
+            }
+            return .Some(k.clone_key())
+        }
+    }
+    .None
+}
+
+/// Resolve the RFC 8216 effective `#EXT-X-MAP` applying to segment `index`.
+pub fn MediaPlaylist.effective_map_at(pl: MediaPlaylist, index: u64) -> Option<Map> {
+    if index >= pl.segments.len() {
+        return .None
+    }
+    let i: u64 = index + 1u64
+    while i > 0u64 {
+        i -= 1u64
+        if pl.segments[i].map is .Some(m) {
+            return .Some(m.clone_map())
+        }
+    }
+    .None
+}
+
+/// Top-level parsed HLS playlist (Master or Media).
+@derive(Eq, Show)
+pub enum Playlist {
+    Master(MasterPlaylist)
+    Media(MediaPlaylist)
+}
+
+// ---------------------------------------------------------------------------
+// View -> Owned Materialization Helpers
+// ---------------------------------------------------------------------------
+
+priv fn opt_span_to_str(src: [u8], sp: Option<Span>) -> Option<str> fails { HlsError } {
+    match sp {
+        .Some(s) => .Some(span_to_str(src, s)?),
+        .None => .None,
+    }
+}
+
+priv fn materialize_key(src: [u8], kv: KeyView) -> Key fails { HlsError } {
+    let m: KeyMethod = match kv.method.kind {
+        .None => .None,
+        .Aes128 => .Aes128,
+        .SampleAes => .SampleAes,
+        .SampleAesCtr => .SampleAesCtr,
+        .Other => .Other(span_to_str(src, kv.method.raw)?),
+    }
+    Key {
+        method: m,
+        uri: opt_span_to_str(src, kv.uri)?,
+        iv: opt_span_to_str(src, kv.iv)?,
+        keyformat: opt_span_to_str(src, kv.keyformat)?,
+        keyformatversions: opt_span_to_str(src, kv.keyformatversions)?,
+    }
+}
+
+priv fn materialize_map(src: [u8], mv: MapView, line: u32) -> Map fails { HlsError } {
+    let others: Vec<ExtAttr> = []
+    let it: AttrListIter = AttrListIter.new(src, mv.attrs_raw, line)
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if !a.name.eq_str(src, "URI") && !a.name.eq_str(src, "BYTERANGE") {
+            others.push(ExtAttr {
+                name: span_to_str(src, a.name)?,
+                value: span_to_str(src, a.value)?,
+                quoted: a.quoted,
+            })
+        }
+    }
+    Map {
+        uri: span_to_str(src, mv.uri)?,
+        byte_range: mv.byte_range,
+        other_attributes: others,
+    }
+}
+
+priv fn is_known_variant_attr(src: [u8], nm: Span) -> bool {
+    nm.eq_str(src, "BANDWIDTH")
+        || nm.eq_str(src, "AVERAGE-BANDWIDTH")
+        || nm.eq_str(src, "CODECS")
+        || nm.eq_str(src, "RESOLUTION")
+        || nm.eq_str(src, "FRAME-RATE")
+        || nm.eq_str(src, "HDCP-LEVEL")
+        || nm.eq_str(src, "AUDIO")
+        || nm.eq_str(src, "VIDEO")
+        || nm.eq_str(src, "SUBTITLES")
+        || nm.eq_str(src, "CLOSED-CAPTIONS")
+        || nm.eq_str(src, "PATHWAY-ID")
+        || nm.eq_str(src, "URI")
+}
+
+priv fn materialize_variant(src: [u8], vv: VariantStreamView) -> VariantStream fails { HlsError } {
+    let hdcp: Option<HdcpLevel> = match vv.hdcp_level {
+        .None => .None,
+        .Some(hv) => match hv.kind {
+            .None => .Some(.None),
+            .Type0 => .Some(.Type0),
+            .Type1 => .Some(.Type1),
+            .Other => .Some(.Other(span_to_str(src, hv.raw)?)),
+        },
+    }
+    let cc: Option<ClosedCaptionGroupId> = match vv.closed_captions {
+        .None => .None,
+        .Some(cv) => match cv {
+            .None => .Some(.None),
+            .GroupId(sp) => .Some(.GroupId(span_to_str(src, sp)?)),
+            .Other(sp) => .Some(.Other(span_to_str(src, sp)?)),
+        },
+    }
+    let others: Vec<ExtAttr> = []
+    let it: AttrListIter = AttrListIter.new(src, vv.attrs_raw, vv.line_no)
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if !is_known_variant_attr(src, a.name) {
+            others.push(ExtAttr {
+                name: span_to_str(src, a.name)?,
+                value: span_to_str(src, a.value)?,
+                quoted: a.quoted,
+            })
+        }
+    }
+    VariantStream {
+        is_i_frame: vv.is_i_frame,
+        uri: span_to_str(src, vv.uri)?,
+        bandwidth: vv.bandwidth,
+        average_bandwidth: vv.average_bandwidth,
+        codecs: opt_span_to_str(src, vv.codecs)?,
+        resolution: vv.resolution,
+        frame_rate: vv.frame_rate,
+        hdcp_level: hdcp,
+        audio: opt_span_to_str(src, vv.audio)?,
+        video: opt_span_to_str(src, vv.video)?,
+        subtitles: opt_span_to_str(src, vv.subtitles)?,
+        closed_captions: cc,
+        pathway_id: opt_span_to_str(src, vv.pathway_id)?,
+        other_attributes: others,
+    }
+}
+
+priv fn is_known_media_attr(src: [u8], nm: Span) -> bool {
+    nm.eq_str(src, "TYPE")
+        || nm.eq_str(src, "URI")
+        || nm.eq_str(src, "GROUP-ID")
+        || nm.eq_str(src, "LANGUAGE")
+        || nm.eq_str(src, "ASSOC-LANGUAGE")
+        || nm.eq_str(src, "NAME")
+        || nm.eq_str(src, "DEFAULT")
+        || nm.eq_str(src, "AUTOSELECT")
+        || nm.eq_str(src, "FORCED")
+        || nm.eq_str(src, "INSTREAM-ID")
+        || nm.eq_str(src, "CHARACTERISTICS")
+        || nm.eq_str(src, "CHANNELS")
+}
+
+priv fn materialize_alt_media(src: [u8], mv: AlternativeMediaView) -> AlternativeMedia fails { HlsError } {
+    let mt: AlternativeMediaType = match mv.media_type.kind {
+        .Audio => .Audio,
+        .Video => .Video,
+        .Subtitles => .Subtitles,
+        .ClosedCaptions => .ClosedCaptions,
+        .Other => .Other(span_to_str(src, mv.media_type.raw)?),
+    }
+    let iid: Option<InstreamId> = match mv.instream_id {
+        .None => .None,
+        .Some(iv) => match iv {
+            .CC(n) => .Some(.CC(n)),
+            .Service(n) => .Some(.Service(n)),
+            .Other(sp) => .Some(.Other(span_to_str(src, sp)?)),
+        },
+    }
+    let others: Vec<ExtAttr> = []
+    let it: AttrListIter = AttrListIter.new(src, mv.attrs_raw, mv.line_no)
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if !is_known_media_attr(src, a.name) {
+            others.push(ExtAttr {
+                name: span_to_str(src, a.name)?,
+                value: span_to_str(src, a.value)?,
+                quoted: a.quoted,
+            })
+        }
+    }
+    AlternativeMedia {
+        media_type: mt,
+        uri: opt_span_to_str(src, mv.uri)?,
+        group_id: span_to_str(src, mv.group_id)?,
+        language: opt_span_to_str(src, mv.language)?,
+        assoc_language: opt_span_to_str(src, mv.assoc_language)?,
+        name: span_to_str(src, mv.name)?,
+        default: mv.default,
+        autoselect: mv.autoselect,
+        forced: mv.forced,
+        instream_id: iid,
+        characteristics: opt_span_to_str(src, mv.characteristics)?,
+        channels: opt_span_to_str(src, mv.channels)?,
+        other_attributes: others,
+    }
+}
+
+priv fn materialize_session_data(src: [u8], sv: SessionDataView) -> SessionData fails { HlsError } {
+    let field: SessionDataField = match sv.field {
+        .Value(sp) => .Value(span_to_str(src, sp)?),
+        .Uri(sp) => .Uri(span_to_str(src, sp)?),
+    }
+    let others: Vec<ExtAttr> = []
+    let it: AttrListIter = AttrListIter.new(src, sv.attrs_raw, sv.line_no)
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if !a.name.eq_str(src, "DATA-ID")
+            && !a.name.eq_str(src, "VALUE")
+            && !a.name.eq_str(src, "URI")
+            && !a.name.eq_str(src, "LANGUAGE")
+            && !a.name.eq_str(src, "FORMAT")
+        {
+            others.push(ExtAttr {
+                name: span_to_str(src, a.name)?,
+                value: span_to_str(src, a.value)?,
+                quoted: a.quoted,
+            })
+        }
+    }
+    SessionData {
+        data_id: span_to_str(src, sv.data_id)?,
+        field,
+        language: opt_span_to_str(src, sv.language)?,
+        format: opt_span_to_str(src, sv.format)?,
+        other_attributes: others,
+    }
+}
+
+priv fn is_known_daterange_attr(src: [u8], nm: Span) -> bool {
+    nm.eq_str(src, "ID")
+        || nm.eq_str(src, "CLASS")
+        || nm.eq_str(src, "START-DATE")
+        || nm.eq_str(src, "END-DATE")
+        || nm.eq_str(src, "DURATION")
+        || nm.eq_str(src, "PLANNED-DURATION")
+        || nm.eq_str(src, "SCTE35-CMD")
+        || nm.eq_str(src, "SCTE35-OUT")
+        || nm.eq_str(src, "SCTE35-IN")
+        || nm.eq_str(src, "END-ON-NEXT")
+}
+
+priv fn materialize_daterange(src: [u8], dv: DateRangeView) -> DateRange fails { HlsError } {
+    let x_attrs: Vec<ExtAttr> = []
+    let others: Vec<ExtAttr> = []
+    let it: AttrListIter = AttrListIter.new(src, dv.attrs_raw, dv.line_no)
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if !is_known_daterange_attr(src, a.name) {
+            let ea: ExtAttr = ExtAttr {
+                name: span_to_str(src, a.name)?,
+                value: span_to_str(src, a.value)?,
+                quoted: a.quoted,
+            }
+            if a.name.starts_with_str(src, "X-") {
+                x_attrs.push(ea)
+            } else {
+                others.push(ea)
+            }
+        }
+    }
+    DateRange {
+        id: span_to_str(src, dv.id)?,
+        class: opt_span_to_str(src, dv.class)?,
+        start_date: dv.start_date,
+        end_date: dv.end_date,
+        duration: dv.duration,
+        planned_duration: dv.planned_duration,
+        scte35_cmd: opt_span_to_str(src, dv.scte35_cmd)?,
+        scte35_out: opt_span_to_str(src, dv.scte35_out)?,
+        scte35_in: opt_span_to_str(src, dv.scte35_in)?,
+        end_on_next: dv.end_on_next,
+        x_prefixed: x_attrs,
+        other_attributes: others,
+    }
+}
+
+priv fn materialize_part(src: [u8], pv: PartView) -> Part fails { HlsError } {
+    Part {
+        uri: span_to_str(src, pv.uri)?,
+        duration: pv.duration,
+        independent: pv.independent,
+        byte_range: pv.byte_range,
+        gap: pv.gap,
+    }
+}
+
+priv fn materialize_unknown(src: [u8], uv: UnknownTagView) -> ExtTag fails { HlsError } {
+    ExtTag {
+        tag: span_to_str(src, uv.tag)?,
+        rest: opt_span_to_str(src, uv.rest)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Level AST Parse Entrypoints
+// ---------------------------------------------------------------------------
+
+/// Parse an HLS Master / Multivariant Playlist from UTF-8 bytes into an owned `MasterPlaylist`.
+pub fn parse_master_playlist(src: [u8]) -> MasterPlaylist fails { HlsError } {
+    let it: MasterStreamIter = MasterStreamIter.parse(src)?
+    let pl: MasterPlaylist = MasterPlaylist.empty()
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .Version(v) => { pl.version = .Some(v) }
+            .IndependentSegments => { pl.independent_segments = true }
+            .Start(s) => { pl.start = .Some(s) }
+            .Variant(v) => { pl.variants.push(materialize_variant(src, v)?) }
+            .Media(m) => { pl.alternatives.push(materialize_alt_media(src, m)?) }
+            .SessionData(sd) => { pl.session_data.push(materialize_session_data(src, sd)?) }
+            .SessionKey(sk) => { pl.session_key.push(SessionKey { key: materialize_key(src, sk)? }) }
+            .ContentSteering(cs) => {
+                pl.content_steering = .Some(ContentSteering {
+                    server_uri: span_to_str(src, cs.server_uri)?,
+                    pathway_id: opt_span_to_str(src, cs.pathway_id)?,
+                })
+            }
+            .Unknown(u) => { pl.unknown_tags.push(materialize_unknown(src, u)?) }
+        }
+    }
+    pl
+}
+
+/// Parse an HLS Media Playlist (RFC 8216 + LL-HLS) from UTF-8 bytes into an owned `MediaPlaylist`.
+pub fn parse_media_playlist(src: [u8]) -> MediaPlaylist fails { HlsError } {
+    let it: SegmentIter = SegmentIter.parse(src)?
+    let pl: MediaPlaylist = MediaPlaylist.empty(0u64)
+    let pending_parts: Vec<Part> = []
+    let pending_unknown: Vec<ExtTag> = []
+
+    loop {
+        let .Some(ev) = it.next_event()? else { break }
+        match ev {
+            .Segment(sv) => {
+                let seg_key: Option<Key> = match sv.key {
+                    .Some(k) => .Some(materialize_key(src, k)?),
+                    .None => .None,
+                }
+                let seg_map: Option<Map> = match sv.map {
+                    .Some(m) => .Some(materialize_map(src, m, sv.line_no)?),
+                    .None => .None,
+                }
+                let seg_dr: Option<DateRange> = match sv.daterange {
+                    .Some(dr) => .Some(materialize_daterange(src, dr)?),
+                    .None => .None,
+                }
+                let seg: MediaSegment = MediaSegment {
+                    media_sequence: sv.media_sequence,
+                    uri: span_to_str(src, sv.uri)?,
+                    duration: sv.duration,
+                    duration_f32: sv.duration_f32,
+                    title: opt_span_to_str(src, sv.title)?,
+                    byte_range: sv.byte_range,
+                    discontinuity: sv.discontinuity,
+                    gap: sv.gap,
+                    bitrate: sv.bitrate,
+                    key: seg_key,
+                    map: seg_map,
+                    program_date_time: sv.program_date_time,
+                    daterange: seg_dr,
+                    parts: pending_parts,
+                    unknown_tags: pending_unknown,
+                }
+                pending_parts = []
+                pending_unknown = []
+                pl.segments.push(seg)
+            }
+            .Part(pv) => {
+                pending_parts.push(materialize_part(src, pv)?)
+            }
+            .PreloadHint(ph) => {
+                let ht: PreloadHintType = match ph.hint_type.kind {
+                    .Part => .Part,
+                    .Map => .Map,
+                    .Other => .Other(span_to_str(src, ph.hint_type.raw)?),
+                }
+                pl.preload_hints.push(PreloadHint {
+                    hint_type: ht,
+                    uri: span_to_str(src, ph.uri)?,
+                    byte_range_start: ph.byte_range_start,
+                    byte_range_length: ph.byte_range_length,
+                })
+            }
+            .RenditionReport(rr) => {
+                pl.rendition_reports.push(RenditionReport {
+                    uri: span_to_str(src, rr.uri)?,
+                    last_msn: rr.last_msn,
+                    last_part: rr.last_part,
+                })
+            }
+            .Skip(sk) => {
+                pl.skip = .Some(Skip {
+                    skipped_segments: sk.skipped_segments,
+                    recently_removed_dateranges: opt_span_to_str(src, sk.recently_removed_dateranges)?,
+                })
+            }
+            .ServerControl(sc) => {
+                pl.server_control = .Some(ServerControl {
+                    can_skip_until: sc.can_skip_until,
+                    can_skip_dateranges: sc.can_skip_dateranges,
+                    hold_back: sc.hold_back,
+                    part_hold_back: sc.part_hold_back,
+                    can_block_reload: sc.can_block_reload,
+                })
+            }
+            .PartInf(pi) => {
+                pl.part_inf = .Some(PartInf { part_target: pi.part_target })
+            }
+            .DateRange(dr) => {
+                pl.dateranges.push(materialize_daterange(src, dr)?)
+            }
+            .EndList => {
+                pl.end_list = true
+            }
+            .Unknown(u) => {
+                pending_unknown.push(materialize_unknown(src, u)?)
+            }
+        }
+    }
+
+    // Flush any LL-HLS trailing parts or trailing unknown tags.
+    pl.trailing_parts = pending_parts
+    pl.unknown_tags = pending_unknown
+
+    let hdr: MediaHeader = it.header()
+    pl.version = hdr.version
+    pl.target_duration = hdr.target_duration
+    pl.media_sequence = hdr.media_sequence
+    pl.discontinuity_sequence = hdr.discontinuity_sequence
+    pl.end_list = hdr.end_list
+    pl.i_frames_only = hdr.i_frames_only
+    pl.independent_segments = hdr.independent_segments
+    pl.start = hdr.start
+    pl.playlist_type = match hdr.playlist_type {
+        .None => .None,
+        .Some(pt) => match pt.kind {
+            .Event => .Some(.Event),
+            .Vod => .Some(.Vod),
+            .Other => .Some(.Other(span_to_str(src, pt.raw)?)),
+        },
+    }
+    pl
+}
+
+/// Auto-detect Master vs Media playlist (RFC 8216 Section 4.1) and parse into `Playlist`.
+pub fn parse_playlist(src: [u8]) -> Playlist fails { HlsError } {
+    match detect_playlist_kind(src)? {
+        .Master => .Master(parse_master_playlist(src)?),
+        .Media => .Media(parse_media_playlist(src)?),
+    }
+}

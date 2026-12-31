@@ -1,0 +1,15 @@
+/// Pure Blood zero-allocation streaming and AST codec for HTTP Live Streaming (HLS)
+/// RFC 8216 + Low-Latency HLS (LL-HLS) `#EXTM3U` Master and Media Playlists over `[u8]`.
+/// Includes zero-alloc `AttrListIter`, `M3u8LineIter`, `MasterStreamIter`, `SegmentIter`,
+/// full RFC 8216 / LL-HLS AST (`MasterPlaylist`, `MediaPlaylist`, `MediaSegment`,
+/// `VariantStream`, `AlternativeMedia`, `Key`, `Map`, `ByteRange`, `DateRange`,
+/// `ServerControl`, `PartInf`, `Part`, `PreloadHint`, `RenditionReport`, `Skip`,
+/// `ContentSteering`), and canonical RFC 8216 / LL-HLS writer (`M3u8Writer`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "hls_m3u8"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

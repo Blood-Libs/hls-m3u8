@@ -1,0 +1,936 @@
+/// Zero-allocation RFC 8216 + LL-HLS lexical scanner (`M3u8LineIter`, `AttrListIter`),
+/// typed attribute/value parsers (integers, floats, resolutions, byte ranges, hex
+/// sequences, YES/NO booleans, RFC 3339 / ISO-8601 date-times), and zero-alloc
+/// playlist kind detection (`PlaylistKind`, `detect_playlist_kind`, `is_master_playlist`).
+///
+/// Every primitive in this module operates strictly over `[u8]` byte slices and `Span`s
+/// with zero heap allocations (`@budget(max_heap_allocs: 0)` provable).
+namespace hls_m3u8
+
+// ---------------------------------------------------------------------------
+// Character Classification & BOM / Span Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+@inline(always)
+pub fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 70u8)
+        || (b >= 97u8 && b <= 102u8)
+}
+
+@inline(always)
+pub fn hex_nibble(b: u8, offset: u64, line: u32) -> u8 fails { HlsError } {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 65u8 && b <= 70u8 {
+        b - 55u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        fail .InvalidHexSequence { offset, line }
+    }
+}
+
+@inline(always)
+pub fn is_space_or_tab(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+/// Skip optional UTF-8 BOM (`0xEF 0xBB 0xBF`) at offset 0.
+@inline(always)
+pub fn skip_bom(src: [u8]) -> u64 {
+    if src.len() >= 3u64 && src[0u64] == 0xEFu8 && src[1u64] == 0xBBu8 && src[2u64] == 0xBFu8 {
+        return 3u64
+    }
+    0u64
+}
+
+/// Trim leading and trailing ASCII spaces and horizontal tabs from `sp`.
+@inline(always)
+pub fn trim_hws(src: [u8], sp: Span) -> Span {
+    let s: u64 = sp.start
+    let e: u64 = if sp.end > src.len() { src.len() } else { sp.end }
+    while s < e && is_space_or_tab(src[s]) {
+        s += 1u64
+    }
+    while e > s && is_space_or_tab(src[e - 1u64]) {
+        e -= 1u64
+    }
+    Span { start: s, end: e }
+}
+
+// ---------------------------------------------------------------------------
+// Core Value Types (Zero-Alloc Copy Structs)
+// ---------------------------------------------------------------------------
+
+/// Video resolution parsed from `RESOLUTION=<width>x<height>`.
+@derive(Copy, Eq, Show)
+pub struct Resolution {
+    pub width: u64
+    pub height: u64
+}
+
+/// Byte sub-range parsed from `#EXT-X-BYTERANGE:<length>[@<offset>]` or `BYTERANGE="..."`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub length: u64
+    pub offset: Option<u64>
+}
+
+/// Parsed RFC 3339 / ISO-8601 date-time (`#EXT-X-PROGRAM-DATE-TIME`, `START-DATE`, `END-DATE`).
+@derive(Copy, Eq, Show)
+pub struct IsoDateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    pub nanos: u32
+    /// Timezone offset east of UTC in seconds (e.g. `+02:00` = `7200`, `-05:00` = `-18000`, `Z` = `0`).
+    pub offset_seconds: i32
+}
+
+/// Return true if `year` is a Gregorian leap year.
+@inline(always)
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4i32 == 0i32 && year % 100i32 != 0i32) || (year % 400i32 == 0i32)
+}
+
+/// Return the number of days in `month` (`1..=12`) of `year`.
+@inline(always)
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1u8 | 3u8 | 5u8 | 7u8 | 8u8 | 10u8 | 12u8 => 31u8,
+        4u8 | 6u8 | 9u8 | 11u8 => 30u8,
+        2u8 => if is_leap_year(year) { 29u8 } else { 28u8 },
+        _ => 0u8,
+    }
+}
+
+/// Convert `IsoDateTime` to UTC Unix timestamp in whole seconds (matching `chrono::DateTime::timestamp`).
+pub fn IsoDateTime.to_unix_seconds(dt: IsoDateTime) -> i64 {
+    let m: i64 = dt.month.to_i64()
+    let y: i64 = if m <= 2i64 { dt.year.to_i64() - 1i64 } else { dt.year.to_i64() }
+    let era: i64 = (if y >= 0i64 { y } else { y - 399i64 }) / 400i64
+    let yoe: i64 = y - era * 400i64
+    let mp: i64 = if m > 2i64 { m - 3i64 } else { m + 9i64 }
+    let doy: i64 = (153i64 * mp + 2i64) / 5i64 + dt.day.to_i64() - 1i64
+    let doe: i64 = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days: i64 = era * 146097i64 + doe - 719468i64
+    let local_sec: i64 = days * 86400i64
+        + dt.hour.to_i64() * 3600i64
+        + dt.minute.to_i64() * 60i64
+        + dt.second.to_i64()
+    local_sec - dt.offset_seconds.to_i64()
+}
+
+/// Convert `IsoDateTime` to UTC Unix timestamp in milliseconds (matching `chrono::DateTime::timestamp_millis`).
+pub fn IsoDateTime.to_unix_millis(dt: IsoDateTime) -> i64 {
+    let secs: i64 = dt.to_unix_seconds()
+    secs * 1000i64 + (dt.nanos / 1_000_000u32).to_i64()
+}
+
+// ---------------------------------------------------------------------------
+// Line Scanner (`M3u8LineIter`)
+// ---------------------------------------------------------------------------
+
+/// Classification of a single logical line in an M3U8 playlist.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    /// Blank or horizontal-whitespace-only line (ignored per RFC 8216 Section 4.1).
+    Empty
+    /// Extended HLS tag line (`#EXTM3U`, `#EXTINF:...`, or `#EXT-...`).
+    Tag
+    /// Comment line starting with `#` that is not a recognized `#EXT` tag prefix.
+    Comment
+    /// Non-empty URI line referencing a Media Playlist or Media Segment.
+    Uri
+}
+
+/// Zero-copy line record yielded by `M3u8LineIter`.
+@derive(Copy, Eq, Show)
+pub struct M3u8Line {
+    /// 1-based physical line number in the source buffer.
+    pub line_no: u32
+    /// Classification of the line.
+    pub kind: LineKind
+    /// Full line span excluding trailing `\r`/`\n`.
+    pub raw: Span
+    /// For `Tag`: tag name including `#` (e.g. `#EXT-X-STREAM-INF`, `#EXTINF`, `#EXTM3U`).
+    /// For `Comment`: comment text after `#`. For `Uri`: URI span. For `Empty`: empty span.
+    pub name: Span
+    /// For `Tag` with `:`: value span immediately following the first `:`. Otherwise `.None`.
+    pub value: Option<Span>
+}
+
+/// Zero-allocation streaming line iterator over an M3U8 byte buffer (`\n` and `\r\n`).
+@derive(Copy)
+pub struct M3u8LineIter {
+    priv src: [u8]
+    priv pos: u64
+    priv line_no: u32
+}
+
+/// Construct a new `M3u8LineIter` over `src`, stripping an optional leading UTF-8 BOM.
+@inline(always)
+pub fn M3u8LineIter.new(src: [u8]) -> M3u8LineIter from { src } {
+    M3u8LineIter { src, pos: skip_bom(src), line_no: 0u32 }
+}
+
+/// Construct a new `M3u8LineIter` starting at an explicit byte offset and line number.
+@inline(always)
+pub fn M3u8LineIter.from_offset(src: [u8], pos: u64, line_no: u32) -> M3u8LineIter from { src } {
+    M3u8LineIter { src, pos, line_no }
+}
+
+/// Current byte cursor position inside the underlying buffer.
+@inline(always)
+pub fn M3u8LineIter.offset(it: M3u8LineIter) -> u64 {
+    it.pos
+}
+
+/// Current 1-based line number of the last yielded line (or `0` before the first call).
+@inline(always)
+pub fn M3u8LineIter.line_number(it: M3u8LineIter) -> u32 {
+    it.line_no
+}
+
+/// Scan the next logical `M3u8Line` from `src` starting at `(pos, line_no)`, advancing both.
+pub fn scan_next_line(src: [u8], mut pos: u64, mut line_no: u32) -> Option<M3u8Line> {
+    let n: u64 = src.len()
+    if pos >= n {
+        return .None
+    }
+    let start: u64 = pos
+    let nl: u64 = std.bytes.find_byte(src, start, n, 10u8)
+    let line_end: u64 = if nl < n {
+        pos = nl + 1u64
+        if nl > start && src[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+    } else {
+        pos = n
+        if n > start && src[n - 1u64] == 13u8 { n - 1u64 } else { n }
+    }
+    line_no += 1u32
+    let lno: u32 = line_no
+    let raw: Span = Span { start, end: line_end }
+
+    // Skip leading horizontal whitespace to detect empty lines and tags/comments/URIs.
+    let s: u64 = start
+    while s < line_end && is_space_or_tab(src[s]) {
+        s += 1u64
+    }
+    if s >= line_end {
+        return .Some(M3u8Line {
+            line_no: lno,
+            kind: .Empty,
+            raw,
+            name: Span.empty(),
+            value: .None,
+        })
+    }
+
+    if src[s] == 35u8 {
+        // '#' -> Tag (`#EXTM3U`, `#EXTINF`, `#EXT-`) or Comment.
+        let rem_len: u64 = line_end - s
+        let is_ext_tag: bool = false
+        if rem_len >= 5u64 && src[s + 1u64] == 69u8 && src[s + 2u64] == 88u8 && src[s + 3u64] == 84u8 {
+            if src[s + 4u64] == 45u8 {
+                is_ext_tag = true
+            } else if rem_len >= 7u64 {
+                if src[s + 4u64] == 77u8 && src[s + 5u64] == 51u8 && src[s + 6u64] == 85u8 {
+                    if rem_len == 7u64 || is_space_or_tab(src[s + 7u64]) {
+                        is_ext_tag = true
+                    }
+                } else if src[s + 4u64] == 73u8 && src[s + 5u64] == 78u8 && src[s + 6u64] == 70u8 {
+                    if rem_len == 7u64 || src[s + 7u64] == 58u8 {
+                        is_ext_tag = true
+                    }
+                }
+            }
+        }
+
+        if is_ext_tag {
+            let colon_pos: u64 = std.bytes.find_byte(src, s, line_end, 58u8)
+            if colon_pos < line_end {
+                let name_sp: Span = Span { start: s, end: colon_pos }
+                let val_sp: Span = Span { start: colon_pos + 1u64, end: line_end }
+                return .Some(M3u8Line {
+                    line_no: lno,
+                    kind: .Tag,
+                    raw,
+                    name: name_sp,
+                    value: .Some(val_sp),
+                })
+            } else {
+                let e_trim: u64 = line_end
+                while e_trim > s && is_space_or_tab(src[e_trim - 1u64]) {
+                    e_trim -= 1u64
+                }
+                return .Some(M3u8Line {
+                    line_no: lno,
+                    kind: .Tag,
+                    raw,
+                    name: Span { start: s, end: e_trim },
+                    value: .None,
+                })
+            }
+        }
+
+        return .Some(M3u8Line {
+            line_no: lno,
+            kind: .Comment,
+            raw,
+            name: Span { start: s + 1u64, end: line_end },
+            value: .None,
+        })
+    }
+
+    // URI line: preserve exact bytes from first non-space to line_end.
+    .Some(M3u8Line {
+        line_no: lno,
+        kind: .Uri,
+        raw,
+        name: Span { start: s, end: line_end },
+        value: .None,
+    })
+}
+
+/// Yield the next `M3u8Line`, or `.None` at EOF.
+pub fn M3u8LineIter.next(mut it: M3u8LineIter) -> Option<M3u8Line> {
+    let pos: u64 = it.pos
+    let lno: u32 = it.line_no
+    let res: Option<M3u8Line> = scan_next_line(it.src, mut pos, mut lno)
+    it.pos = pos
+    it.line_no = lno
+    res
+}
+
+// ---------------------------------------------------------------------------
+// Attribute List Lexer (`AttrListIter`, RFC 8216 Section 4.2)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy RFC 8216 attribute pair (`NAME=VALUE`) yielded by `AttrListIter`.
+@derive(Copy, Eq, Show)
+pub struct Attr {
+    /// Attribute name span (e.g. `BANDWIDTH`, `CODECS`, `URI`, `X-CUSTOM`).
+    pub name: Span
+    /// Attribute value span (without surrounding `"` quotes when `quoted == true`).
+    pub value: Span
+    /// True if the value was enclosed in double quotes (`"..."`).
+    pub quoted: bool
+    /// Byte offset where this attribute started in the playlist buffer.
+    pub offset: u64
+}
+
+/// Zero-allocation iterator over an RFC 8216 Section 4.2 attribute list (`KEY=VAL,...`).
+///
+/// Correctly handles quoted strings containing commas (`CODECS="avc1.640028,mp4a.40.2"`),
+/// hexadecimal sequences (`IV=0x...`), decimal integers, floats, resolutions (`1920x1080`),
+/// and enumerated strings (`AES-128`, `YES`/`NO`, `TYPE-0`, `NONE`) with 0 heap allocations.
+@derive(Copy)
+pub struct AttrListIter {
+    priv src: [u8]
+    priv pos: u64
+    priv end: u64
+    priv line: u32
+}
+
+/// Construct an `AttrListIter` over `src[span.start..span.end]`.
+@inline(always)
+pub fn AttrListIter.new(src: [u8], span: Span, line: u32) -> AttrListIter from { src } {
+    let e: u64 = if span.end > src.len() { src.len() } else { span.end }
+    let s: u64 = if span.start > e { e } else { span.start }
+    AttrListIter { src, pos: s, end: e, line }
+}
+
+/// Construct an `AttrListIter` over an entire attribute-list byte slice.
+@inline(always)
+pub fn AttrListIter.from_bytes(src: [u8]) -> AttrListIter from { src } {
+    AttrListIter { src, pos: 0u64, end: src.len(), line: 1u32 }
+}
+
+/// Yield the next `Attr`, or `.None` when all attributes in the list have been consumed.
+pub fn AttrListIter.next(mut it: AttrListIter) -> Option<Attr> fails { HlsError } {
+    let src: [u8] = it.src
+    let end: u64 = it.end
+    let p: u64 = it.pos
+
+    while p < end && is_space_or_tab(src[p]) {
+        p += 1u64
+    }
+    if p >= end {
+        it.pos = end
+        return .None
+    }
+
+    let attr_offset: u64 = p
+    let name_start: u64 = p
+    while p < end {
+        let b: u8 = src[p]
+        if b == 61u8 || b == 44u8 || b == 34u8 || b == 10u8 || b == 13u8 {
+            break
+        }
+        p += 1u64
+    }
+    let name_end: u64 = p
+    while name_end > name_start && is_space_or_tab(src[name_end - 1u64]) {
+        name_end -= 1u64
+    }
+    if name_end <= name_start || p >= end || src[p] != 61u8 {
+        fail .MalformedAttribute { offset: attr_offset, line: it.line }
+    }
+    // Consume '='
+    p += 1u64
+    if p >= end {
+        fail .MalformedAttribute { offset: attr_offset, line: it.line }
+    }
+
+    if src[p] == 34u8 {
+        // Quoted-string value: "..."
+        let quote_start: u64 = p
+        p += 1u64
+        let val_start: u64 = p
+        while p < end && src[p] != 34u8 {
+            if src[p] == 10u8 || src[p] == 13u8 {
+                fail .UnterminatedQuote { offset: quote_start, line: it.line }
+            }
+            p += 1u64
+        }
+        if p >= end || src[p] != 34u8 {
+            fail .UnterminatedQuote { offset: quote_start, line: it.line }
+        }
+        let val_end: u64 = p
+        // Consume closing '"'
+        p += 1u64
+        while p < end && is_space_or_tab(src[p]) {
+            p += 1u64
+        }
+        if p < end {
+            if src[p] != 44u8 {
+                fail .MalformedAttribute { offset: p, line: it.line }
+            }
+            p += 1u64
+        }
+        it.pos = p
+        return .Some(Attr {
+            name: Span { start: name_start, end: name_end },
+            value: Span { start: val_start, end: val_end },
+            quoted: true,
+            offset: attr_offset,
+        })
+    }
+
+    // Unquoted value (decimal-integer, float, hex, resolution, enumerated-string)
+    let val_start: u64 = p
+    while p < end && src[p] != 44u8 {
+        if src[p] == 34u8 || src[p] == 10u8 || src[p] == 13u8 {
+            fail .MalformedAttribute { offset: p, line: it.line }
+        }
+        p += 1u64
+    }
+    let val_end: u64 = p
+    while val_end > val_start && is_space_or_tab(src[val_end - 1u64]) {
+        val_end -= 1u64
+    }
+    if val_end <= val_start {
+        fail .MalformedAttribute { offset: attr_offset, line: it.line }
+    }
+    if p < end && src[p] == 44u8 {
+        p += 1u64
+    }
+    it.pos = p
+    .Some(Attr {
+        name: Span { start: name_start, end: name_end },
+        value: Span { start: val_start, end: val_end },
+        quoted: false,
+        offset: attr_offset,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Typed Value Parsers
+// ---------------------------------------------------------------------------
+
+/// Parse an unsigned 64-bit decimal integer from `src[sp.start..sp.end]`.
+pub fn parse_u64_span(src: [u8], sp: Span, line: u32) -> u64 fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    if t.is_empty() {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let acc: u64 = 0u64
+    while p < t.end {
+        let b: u8 = src[p]
+        if !is_ascii_digit(b) {
+            fail .InvalidNumber { offset: p, line }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (std.u64.MAX - d) / 10u64 {
+            fail .IntegerOverflow
+        }
+        acc = acc * 10u64 + d
+        p += 1u64
+    }
+    acc
+}
+
+/// Parse an unsigned 32-bit decimal integer from `src[sp.start..sp.end]`.
+pub fn parse_u32_span(src: [u8], sp: Span, line: u32) -> u32 fails { HlsError } {
+    let v: u64 = parse_u64_span(src, sp, line)?
+    if v > 4_294_967_295u64 {
+        fail .IntegerOverflow
+    }
+    v.to_u32()
+}
+
+/// Parse an unsigned 8-bit decimal integer from `src[sp.start..sp.end]`.
+pub fn parse_u8_span(src: [u8], sp: Span, line: u32) -> u8 fails { HlsError } {
+    let v: u64 = parse_u64_span(src, sp, line)?
+    if v > 255u64 {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    v.to_u8()
+}
+
+priv const POW10_F64: [f64; 16] = [
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+    100_000_000.0,
+    1_000_000_000.0,
+    10_000_000_000.0,
+    100_000_000_000.0,
+    1_000_000_000_000.0,
+    10_000_000_000_000.0,
+    100_000_000_000_000.0,
+    1_000_000_000_000_000.0,
+]
+
+/// Parse a finite IEEE-754 `f64` from an RFC 8216 decimal-floating-point or
+/// signed-decimal-floating-point span with zero heap allocations.
+pub fn parse_f64_span(src: [u8], sp: Span, line: u32) -> f64 fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    if t.is_empty() {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let end: u64 = t.end
+    let neg: bool = false
+    if src[p] == 45u8 || src[p] == 43u8 {
+        neg = src[p] == 45u8
+        p += 1u64
+    }
+    let digits_before: u64 = 0u64
+    let digits_after: u64 = 0u64
+    let has_dot: bool = false
+    let acc: u64 = 0u64
+    let fast_ok: bool = true
+    let total_digits: u64 = 0u64
+
+    while p < end && is_ascii_digit(src[p]) {
+        digits_before += 1u64
+        total_digits += 1u64
+        if total_digits <= 15u64 {
+            acc = acc * 10u64 + (src[p] - 48u8).to_u64()
+        } else {
+            fast_ok = false
+        }
+        p += 1u64
+    }
+    if p < end && src[p] == 46u8 {
+        has_dot = true
+        p += 1u64
+        while p < end && is_ascii_digit(src[p]) {
+            digits_after += 1u64
+            total_digits += 1u64
+            if total_digits <= 15u64 {
+                acc = acc * 10u64 + (src[p] - 48u8).to_u64()
+            } else {
+                fast_ok = false
+            }
+            p += 1u64
+        }
+    }
+    if digits_before == 0u64 || (has_dot && digits_after == 0u64) || p != end {
+        fail .InvalidNumber { offset: t.start, line }
+    }
+
+    // Clinger's exact fast path: acc < 10^15 < 2^53 and 10^digits_after <= 10^15 < 2^53 are both
+    // exact IEEE-754 binary64 operands, so a single division produces the exact rounded f64.
+    if fast_ok && digits_after <= 15u64 {
+        let mag: f64 = if digits_after == 0u64 {
+            acc.to_f64()
+        } else {
+            acc.to_f64() / POW10_F64[digits_after]
+        }
+        if !neg {
+            return mag
+        } else if acc != 0u64 {
+            return 0.0 - mag
+        } else {
+            return 0.0
+        }
+    }
+
+    let s_start: u64 = if src[t.start] == 43u8 { t.start + 1u64 } else { t.start }
+    let v: f64 = try {
+        std.num.parse_f64_bytes(src[s_start..end])?
+    } catch {
+        std.Malformed { .. } => fail .InvalidNumber { offset: t.start, line },
+    }
+    if !v.is_finite() {
+        fail .InvalidNumber { offset: t.start, line }
+    }
+    v
+}
+
+/// Parse a finite IEEE-754 `f32` from an RFC 8216 decimal span with zero heap allocations.
+pub fn parse_f32_span(src: [u8], sp: Span, line: u32) -> f32 fails { HlsError } {
+    let v64: f64 = parse_f64_span(src, sp, line)?
+    let v32: f32 = v64.to_f32()
+    if !v32.is_finite() {
+        fail .InvalidNumber { offset: sp.start, line }
+    }
+    v32
+}
+
+/// Parse RFC 8216 enumerated boolean (`YES` -> `true`, `NO` -> `false`).
+pub fn parse_yes_no_span(src: [u8], sp: Span, line: u32) -> bool fails { HlsError } {
+    if sp.eq_str(src, "YES") {
+        true
+    } else if sp.eq_str(src, "NO") {
+        false
+    } else {
+        fail .InvalidAttributeValue { offset: sp.start, line }
+    }
+}
+
+/// Parse RFC 8216 `decimal-resolution` (`<width>x<height>`).
+pub fn parse_resolution_span(src: [u8], sp: Span, line: u32) -> Resolution fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    let p: u64 = t.start
+    let x_pos: u64 = t.end
+    while p < t.end {
+        if src[p] == 120u8 {
+            x_pos = p
+            break
+        }
+        p += 1u64
+    }
+    if x_pos <= t.start || x_pos + 1u64 >= t.end {
+        fail .InvalidResolution { offset: sp.start, line }
+    }
+    let w: u64 = parse_u64_span(src, Span { start: t.start, end: x_pos }, line) catch {
+        HlsError.InvalidNumber { offset, line: err_line } => fail .InvalidResolution { offset, line: err_line },
+        HlsError.IntegerOverflow => fail .IntegerOverflow,
+        _ => fail .InvalidResolution { offset: sp.start, line },
+    }
+    let h: u64 = parse_u64_span(src, Span { start: x_pos + 1u64, end: t.end }, line) catch {
+        HlsError.InvalidNumber { offset, line: err_line } => fail .InvalidResolution { offset, line: err_line },
+        HlsError.IntegerOverflow => fail .IntegerOverflow,
+        _ => fail .InvalidResolution { offset: x_pos + 1u64, line },
+    }
+    Resolution { width: w, height: h }
+}
+
+/// Parse RFC 8216 byte range (`<length>` or `<length>@<offset>`).
+pub fn parse_byterange_span(src: [u8], sp: Span, line: u32) -> ByteRange fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    if t.is_empty() {
+        fail .InvalidByteRange { offset: sp.start, line }
+    }
+    let p: u64 = t.start
+    let at_pos: u64 = t.end
+    while p < t.end {
+        if src[p] == 64u8 {
+            at_pos = p
+            break
+        }
+        p += 1u64
+    }
+    let len_val: u64 = parse_u64_span(src, Span { start: t.start, end: at_pos }, line) catch {
+        HlsError.InvalidNumber { offset, line: err_line } => fail .InvalidByteRange { offset, line: err_line },
+        HlsError.IntegerOverflow => fail .IntegerOverflow,
+        _ => fail .InvalidByteRange { offset: sp.start, line },
+    }
+    if at_pos == t.end {
+        return ByteRange { length: len_val, offset: .None }
+    }
+    if at_pos + 1u64 >= t.end {
+        fail .InvalidByteRange { offset: at_pos, line }
+    }
+    let off_val: u64 = parse_u64_span(src, Span { start: at_pos + 1u64, end: t.end }, line) catch {
+        HlsError.InvalidNumber { offset, line: err_line } => fail .InvalidByteRange { offset, line: err_line },
+        HlsError.IntegerOverflow => fail .IntegerOverflow,
+        _ => fail .InvalidByteRange { offset: at_pos + 1u64, line },
+    }
+    ByteRange { length: len_val, offset: .Some(off_val) }
+}
+
+/// Validate an RFC 8216 `hexadecimal-sequence` (`0x...` or `0X...` followed by >= 1 hex digits).
+pub fn validate_hex_span(src: [u8], sp: Span, line: u32) fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    if t.len() < 3u64 {
+        fail .InvalidHexSequence { offset: sp.start, line }
+    }
+    if src[t.start] != 48u8 || (src[t.start + 1u64] != 120u8 && src[t.start + 1u64] != 88u8) {
+        fail .InvalidHexSequence { offset: t.start, line }
+    }
+    let p: u64 = t.start + 2u64
+    while p < t.end {
+        if !is_ascii_hex(src[p]) {
+            fail .InvalidHexSequence { offset: p, line }
+        }
+        p += 1u64
+    }
+}
+
+/// Parse an RFC 8216 `hexadecimal-sequence` (`0x...`, up to 32 hex digits) into a big-endian
+/// 16-byte AES-128 Initialization Vector (`[u8; 16]`), left-padded with zeros if shorter.
+pub fn parse_hex_iv_16(src: [u8], sp: Span, line: u32) -> [u8; 16] fails { HlsError } {
+    validate_hex_span(src, sp, line)?
+    let t: Span = trim_hws(src, sp)
+    let digits_start: u64 = t.start + 2u64
+    let n_digits: u64 = t.end - digits_start
+    if n_digits > 32u64 {
+        fail .InvalidHexSequence { offset: digits_start, line }
+    }
+    let out: [u8; 16] = [0u8; 16]
+    let d_idx: u64 = n_digits
+    let byte_idx: u64 = 16u64
+    while d_idx > 0u64 {
+        byte_idx -= 1u64
+        d_idx -= 1u64
+        let lo: u8 = hex_nibble(src[digits_start + d_idx], digits_start + d_idx, line)?
+        let hi: u8 = if d_idx > 0u64 {
+            d_idx -= 1u64
+            hex_nibble(src[digits_start + d_idx], digits_start + d_idx, line)?
+        } else {
+            0u8
+        }
+        out[byte_idx] = (hi << 4u8) | lo
+    }
+    out
+}
+
+/// Parse fixed-width `n` ASCII digits starting at `pos` inside `src[..end]`.
+priv fn parse_fixed_digits(src: [u8], pos: u64, count: u64, end: u64, line: u32) -> u32 fails { HlsError } {
+    if pos + count > end {
+        fail .InvalidDateTime { offset: pos, line }
+    }
+    let acc: u32 = 0u32
+    let i: u64 = 0u64
+    while i < count {
+        let b: u8 = src[pos + i]
+        if !is_ascii_digit(b) {
+            fail .InvalidDateTime { offset: pos + i, line }
+        }
+        acc = acc * 10u32 + (b - 48u8).to_u32()
+        i += 1u64
+    }
+    acc
+}
+
+/// Parse an RFC 3339 / ISO-8601 date-time (`YYYY-MM-DDThh:mm:ss[.fffffffff](Z|[+-]hh:mm)`)
+/// with calendar range validation and zero heap allocations.
+pub fn parse_iso8601_span(src: [u8], sp: Span, line: u32) -> IsoDateTime fails { HlsError } {
+    let t: Span = trim_hws(src, sp)
+    let p: u64 = t.start
+    let end: u64 = t.end
+    // Minimum length: YYYY-MM-DDThh:mm:ssZ (20 bytes)
+    if end - p < 20u64 {
+        fail .InvalidDateTime { offset: sp.start, line }
+    }
+    let year: i32 = parse_fixed_digits(src, p, 4u64, end, line)?.to_i32()
+    if src[p + 4u64] != 45u8 {
+        fail .InvalidDateTime { offset: p + 4u64, line }
+    }
+    let month: u8 = parse_fixed_digits(src, p + 5u64, 2u64, end, line)?.to_u8()
+    if src[p + 7u64] != 45u8 {
+        fail .InvalidDateTime { offset: p + 7u64, line }
+    }
+    let day: u8 = parse_fixed_digits(src, p + 8u64, 2u64, end, line)?.to_u8()
+    let sep: u8 = src[p + 10u64]
+    if sep != 84u8 && sep != 116u8 && sep != 32u8 {
+        fail .InvalidDateTime { offset: p + 10u64, line }
+    }
+    let hour: u8 = parse_fixed_digits(src, p + 11u64, 2u64, end, line)?.to_u8()
+    if src[p + 13u64] != 58u8 {
+        fail .InvalidDateTime { offset: p + 13u64, line }
+    }
+    let minute: u8 = parse_fixed_digits(src, p + 14u64, 2u64, end, line)?.to_u8()
+    if src[p + 16u64] != 58u8 {
+        fail .InvalidDateTime { offset: p + 16u64, line }
+    }
+    let second: u8 = parse_fixed_digits(src, p + 17u64, 2u64, end, line)?.to_u8()
+
+    if month < 1u8 || month > 12u8 {
+        fail .InvalidDateTime { offset: p + 5u64, line }
+    }
+    let max_day: u8 = days_in_month(year, month)
+    if day < 1u8 || day > max_day {
+        fail .InvalidDateTime { offset: p + 8u64, line }
+    }
+    if hour > 23u8 || minute > 59u8 || second > 59u8 {
+        fail .InvalidDateTime { offset: p + 11u64, line }
+    }
+
+    p += 19u64
+    let nanos: u32 = 0u32
+    if p < end && src[p] == 46u8 {
+        p += 1u64
+        let frac_start: u64 = p
+        let scale: u32 = 100_000_000u32
+        while p < end && is_ascii_digit(src[p]) {
+            if scale > 0u32 {
+                nanos += (src[p] - 48u8).to_u32() * scale
+                scale = scale / 10u32
+            }
+            p += 1u64
+        }
+        if p == frac_start {
+            fail .InvalidDateTime { offset: frac_start, line }
+        }
+    }
+
+    if p >= end {
+        fail .InvalidDateTime { offset: p, line }
+    }
+    let tz_byte: u8 = src[p]
+    let offset_seconds: i32 = 0i32
+    if tz_byte == 90u8 || tz_byte == 122u8 {
+        // 'Z' or 'z'
+        p += 1u64
+    } else if tz_byte == 43u8 || tz_byte == 45u8 {
+        let sign: i32 = if tz_byte == 45u8 { -1i32 } else { 1i32 }
+        p += 1u64
+        let tz_h: u32 = parse_fixed_digits(src, p, 2u64, end, line)?
+        p += 2u64
+        if p < end && src[p] == 58u8 {
+            p += 1u64
+        }
+        let tz_m: u32 = parse_fixed_digits(src, p, 2u64, end, line)?
+        p += 2u64
+        if tz_h > 23u32 || tz_m > 59u32 {
+            fail .InvalidDateTime { offset: t.start, line }
+        }
+        offset_seconds = sign * (tz_h.to_i32() * 3600i32 + tz_m.to_i32() * 60i32)
+    } else {
+        fail .InvalidDateTime { offset: p, line }
+    }
+
+    if p != end {
+        fail .InvalidDateTime { offset: p, line }
+    }
+    IsoDateTime { year, month, day, hour, minute, second, nanos, offset_seconds }
+}
+
+// ---------------------------------------------------------------------------
+// Playlist Kind Detection (RFC 8216 + LL-HLS, Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// High-level HLS playlist classification (RFC 8216 Section 4.1).
+@derive(Copy, Eq, Show)
+pub enum PlaylistKind {
+    /// Multivariant / Master Playlist referencing variant Media Playlists.
+    Master
+    /// Media Playlist listing Media Segments (and optional LL-HLS partial segments).
+    Media
+}
+
+/// Validate the mandatory `#EXTM3U` header and classify `src` as `.Master` or `.Media`
+/// in a single zero-allocation scan.
+///
+/// Fails with `HlsError.MissingExtM3u` if the first line (after optional UTF-8 BOM)
+/// is not `#EXTM3U`. If no Master-specific or Media-specific tag is found, defaults to
+/// `.Media` (matching `m3u8-rs::is_master_playlist`).
+pub fn detect_playlist_kind(src: [u8]) -> PlaylistKind fails { HlsError } {
+    let it: M3u8LineIter = M3u8LineIter.new(src)
+    let .Some(first) = it.next() else {
+        fail .MissingExtM3u
+    }
+    if first.kind != .Tag || !first.name.eq_str(src, "#EXTM3U") || first.value is .Some(_) {
+        fail .MissingExtM3u
+    }
+
+    loop {
+        let .Some(ln) = it.next() else { break }
+        if ln.kind != .Tag {
+            continue
+        }
+        let nm: Span = ln.name
+        // Master / Multivariant Playlist tags (RFC 8216 Section 4.3.4 + Content Steering)
+        if nm.eq_str(src, "#EXT-X-STREAM-INF")
+            || nm.eq_str(src, "#EXT-X-I-FRAME-STREAM-INF")
+            || nm.eq_str(src, "#EXT-X-MEDIA")
+            || nm.eq_str(src, "#EXT-X-SESSION-DATA")
+            || nm.eq_str(src, "#EXT-X-SESSION-KEY")
+            || nm.eq_str(src, "#EXT-X-CONTENT-STEERING")
+        {
+            return .Master
+        }
+        // Media Playlist & LL-HLS Media tags (RFC 8216 Sections 4.3.2 & 4.3.3 + LL-HLS)
+        if nm.eq_str(src, "#EXT-X-TARGETDURATION")
+            || nm.eq_str(src, "#EXT-X-MEDIA-SEQUENCE")
+            || nm.eq_str(src, "#EXT-X-DISCONTINUITY-SEQUENCE")
+            || nm.eq_str(src, "#EXT-X-ENDLIST")
+            || nm.eq_str(src, "#EXT-X-PLAYLIST-TYPE")
+            || nm.eq_str(src, "#EXT-X-I-FRAMES-ONLY")
+            || nm.eq_str(src, "#EXTINF")
+            || nm.eq_str(src, "#EXT-X-BYTERANGE")
+            || nm.eq_str(src, "#EXT-X-DISCONTINUITY")
+            || nm.eq_str(src, "#EXT-X-KEY")
+            || nm.eq_str(src, "#EXT-X-MAP")
+            || nm.eq_str(src, "#EXT-X-PROGRAM-DATE-TIME")
+            || nm.eq_str(src, "#EXT-X-DATERANGE")
+            || nm.eq_str(src, "#EXT-X-GAP")
+            || nm.eq_str(src, "#EXT-X-BITRATE")
+            || nm.eq_str(src, "#EXT-X-SERVER-CONTROL")
+            || nm.eq_str(src, "#EXT-X-PART-INF")
+            || nm.eq_str(src, "#EXT-X-PART")
+            || nm.eq_str(src, "#EXT-X-PRELOAD-HINT")
+            || nm.eq_str(src, "#EXT-X-RENDITION-REPORT")
+            || nm.eq_str(src, "#EXT-X-SKIP")
+        {
+            return .Media
+        }
+    }
+    .Media
+}
+
+/// Convenience boolean wrapper matching `m3u8_rs::is_master_playlist`: returns `true` iff
+/// `src` begins with `#EXTM3U` and contains a Master Playlist tag before any Media tag.
+pub fn is_master_playlist(src: [u8]) -> bool {
+    let kind: PlaylistKind = detect_playlist_kind(src) catch {
+        HlsError.MissingExtM3u => return false,
+        HlsError.MalformedAttribute { .. }
+        | HlsError.UnterminatedQuote { .. }
+        | HlsError.MissingAttribute { .. }
+        | HlsError.InvalidAttributeQuoting { .. }
+        | HlsError.InvalidAttributeValue { .. }
+        | HlsError.InvalidNumber { .. }
+        | HlsError.IntegerOverflow
+        | HlsError.InvalidResolution { .. }
+        | HlsError.InvalidByteRange { .. }
+        | HlsError.InvalidHexSequence { .. }
+        | HlsError.InvalidDateTime { .. }
+        | HlsError.InvalidExtInf { .. }
+        | HlsError.MissingVariantUri { .. }
+        | HlsError.InvalidMediaTag { .. }
+        | HlsError.InvalidSessionData { .. }
+        | HlsError.InvalidUtf8 { .. }
+        | HlsError.InvalidWriterInput => return false,
+    }
+    kind == .Master
+}

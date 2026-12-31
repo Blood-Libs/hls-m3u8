@@ -1,0 +1,387 @@
+/// Comprehensive unit and round-trip tests for Master Playlists, Media Playlists,
+/// Low-Latency HLS (LL-HLS), `M3u8Writer`, and RFC 8216 error/corruption paths.
+namespace hls_m3u8
+
+test "parse_and_roundtrip_rich_master_playlist" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"https://steer.example/v1\",PATHWAY-ID=\"CDN-A\"\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio/en.m3u8\",GROUP-ID=\"audio-aac\",LANGUAGE=\"en\",ASSOC-LANGUAGE=\"en-US\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,CHARACTERISTICS=\"public.accessibility.describes-video\",CHANNELS=\"6\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI=\"subs/pt.m3u8\",GROUP-ID=\"subs\",LANGUAGE=\"pt-BR\",NAME=\"Portugues\",DEFAULT=NO,AUTOSELECT=YES,FORCED=YES\n#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",LANGUAGE=\"en\",NAME=\"CC1\",INSTREAM-ID=\"CC1\"\n#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",LANGUAGE=\"es\",NAME=\"Service 2\",INSTREAM-ID=\"SERVICE2\"\n#EXT-X-STREAM-INF:BANDWIDTH=12000000,AVERAGE-BANDWIDTH=10500000,CODECS=\"hvc1.1.6.L150.90,mp4a.40.2\",RESOLUTION=3840x2160,FRAME-RATE=60.0,HDCP-LEVEL=TYPE-1,AUDIO=\"audio-aac\",SUBTITLES=\"subs\",CLOSED-CAPTIONS=\"cc\",PATHWAY-ID=\"CDN-A\",X-CUSTOM=42\nvideo/2160p/index.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2800000,CODECS=\"avc1.64001f,mp4a.40.2\",RESOLUTION=1280x720,FRAME-RATE=30.0,HDCP-LEVEL=NONE,AUDIO=\"audio-aac\",CLOSED-CAPTIONS=NONE\nvideo/720p/index.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=800000,CODECS=\"avc1.64001f\",RESOLUTION=1280x720,URI=\"video/720p/iframes.m3u8\"\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example.title\",VALUE=\"Live Concert\",LANGUAGE=\"en\"\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example.meta\",URI=\"https://cdn.example/meta.json\",FORMAT=JSON\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://keys.example/k1\",IV=0x00000000000000000000000000000001,KEYFORMAT=\"identity\",KEYFORMATVERSIONS=\"1\"\n#EXT-X-START:TIME-OFFSET=12.5,PRECISE=YES\n#EXT-X-CUSTOM-MASTER:FOO=BAR\n"
+
+    let parsed: Playlist = parse_playlist(raw)?
+    let .Master(pl) = parsed else { assert false; return }
+
+    assert pl.version == .Some(7u32)
+    assert pl.independent_segments
+    assert pl.content_steering is .Some(_)
+    if pl.content_steering is .Some(cs) {
+        assert cs.server_uri == "https://steer.example/v1"
+        assert cs.pathway_id == .Some("CDN-A")
+    }
+    assert pl.alternatives.len() == 4u64
+    assert pl.alternatives[0u64].media_type == .Audio
+    assert pl.alternatives[0u64].channels == .Some("6")
+    assert pl.alternatives[0u64].default
+    assert pl.alternatives[1u64].media_type == .Subtitles
+    assert pl.alternatives[1u64].forced
+    assert pl.alternatives[2u64].media_type == .ClosedCaptions
+    assert pl.alternatives[2u64].instream_id == .Some(.CC(1u8))
+    assert pl.alternatives[3u64].instream_id == .Some(.Service(2u8))
+
+    assert pl.variants.len() == 3u64
+    assert !pl.variants[0u64].is_i_frame
+    assert pl.variants[0u64].bandwidth == 12_000_000u64
+    assert pl.variants[0u64].average_bandwidth == .Some(10_500_000u64)
+    assert pl.variants[0u64].resolution == .Some(Resolution { width: 3840u64, height: 2160u64 })
+    assert pl.variants[0u64].frame_rate == .Some(60.0)
+    assert pl.variants[0u64].hdcp_level == .Some(.Type1)
+    assert pl.variants[0u64].pathway_id == .Some("CDN-A")
+    assert pl.variants[0u64].closed_captions == .Some(.GroupId("cc"))
+    assert pl.variants[0u64].other_attributes.len() == 1u64
+    assert pl.variants[0u64].uri == "video/2160p/index.m3u8"
+
+    assert pl.variants[1u64].closed_captions == .Some(.None)
+    assert pl.variants[1u64].hdcp_level == .Some(.None)
+
+    assert pl.variants[2u64].is_i_frame
+    assert pl.variants[2u64].uri == "video/720p/iframes.m3u8"
+
+    assert pl.session_data.len() == 2u64
+    assert pl.session_data[0u64].field == .Value("Live Concert")
+    assert pl.session_data[1u64].field == .Uri("https://cdn.example/meta.json")
+    assert pl.session_data[1u64].format == .Some("JSON")
+
+    assert pl.session_key.len() == 1u64
+    assert pl.session_key[0u64].key.method == .Aes128
+
+    assert pl.start == .Some(Start { time_offset: 12.5, precise: .Some(true) })
+    assert pl.unknown_tags.len() == 1u64
+    assert pl.unknown_tags[0u64].tag == "X-CUSTOM-MASTER"
+
+    // Write back and re-parse -> exact structural equality
+    let written: Vec<u8> = write_master_playlist(pl)?
+    let reparsed: MasterPlaylist = parse_master_playlist(written.view_of())?
+    assert reparsed == pl
+}
+
+test "parse_and_roundtrip_media_playlist_with_key_map_inheritance" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:100\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-I-FRAMES-ONLY\n#EXT-X-START:TIME-OFFSET=-6.0,PRECISE=NO\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"720@0\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://keys.example/100\",IV=0x00000000000000000000000000000064\n#EXT-X-PROGRAM-DATE-TIME:2026-01-15T12:00:00.000Z\n#EXT-X-DATERANGE:ID=\"ad-1\",CLASS=\"com.example.ad\",START-DATE=\"2026-01-15T12:00:00.000Z\",PLANNED-DURATION=30.0,SCTE35-OUT=0xFC3011,X-AD-TYPE=\"preroll\",END-ON-NEXT=YES\n#EXT-X-BYTERANGE:51200@720\n#EXT-X-BITRATE:4500\n#EXT-X-CUE-OUT:DURATION=30\n#EXTINF:4.0,seg-100\nseg100.m4s\n#EXT-X-BYTERANGE:49152\n#EXTINF:6.0,\nseg101.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-KEY:METHOD=NONE\n#EXT-X-GAP\n#EXTINF:2.5,gap-seg\nseg102.m4s\n#EXT-X-ENDLIST\n"
+
+    // Verify streaming SegmentIter stateful active_key/active_map inheritance
+    let sit: SegmentIter = SegmentIter.parse(raw)?
+    let .Some(s0) = sit.next()? else { assert false; return }
+    assert s0.media_sequence == 100u64
+    assert s0.discontinuity_sequence == 2u64
+    assert s0.key is .Some(_)
+    assert s0.map is .Some(_)
+    assert sit.active_key() is .Some(_)
+    assert sit.active_map() is .Some(_)
+    assert s0.duration == 4.0
+    assert s0.duration_f32 == 4.0f32
+    assert s0.bitrate == .Some(4500u64)
+
+    let .Some(s1) = sit.next()? else { assert false; return }
+    assert s1.media_sequence == 101u64
+    // Per-segment key/map is None (unchanged), while RFC 8216 active_key/active_map persist!
+    assert s1.key is .None
+    assert s1.map is .None
+    assert sit.active_key() is .Some(_)
+    assert sit.active_map() is .Some(_)
+    assert s1.byte_range == .Some(ByteRange { length: 49152u64, offset: .None })
+    assert s1.title is .None
+
+    let .Some(s2) = sit.next()? else { assert false; return }
+    assert s2.media_sequence == 102u64
+    assert s2.discontinuity
+    assert s2.discontinuity_sequence == 3u64
+    assert s2.gap
+    // METHOD=NONE clears active_key while map still persists
+    assert s2.key is .Some(_)
+    assert sit.active_key() is .None
+    assert sit.active_map() is .Some(_)
+
+    assert sit.next()? is .None
+    let hdr: MediaHeader = sit.header()
+    assert hdr.version == .Some(6u32)
+    assert hdr.target_duration == 6u64
+    assert hdr.media_sequence == 100u64
+    assert hdr.discontinuity_sequence == 2u64
+    assert hdr.end_list
+    assert hdr.i_frames_only
+    assert hdr.independent_segments
+
+    // Full AST parse + effective_key_at / effective_map_at + roundtrip
+    let .Media(pl) = parse_playlist(raw)? else { assert false; return }
+    assert pl.segments.len() == 3u64
+    assert pl.total_duration() == 12.5
+    assert pl.effective_key_at(0u64) is .Some(_)
+    assert pl.effective_key_at(1u64) is .Some(_)
+    assert pl.effective_key_at(2u64) is .None
+    assert pl.effective_map_at(2u64) is .Some(_)
+    if pl.segments[0u64].daterange is .Some(dr) {
+        assert dr.id == "ad-1"
+        assert dr.class == .Some("com.example.ad")
+        assert dr.planned_duration == .Some(30.0)
+        assert dr.scte35_out == .Some("0xFC3011")
+        assert dr.end_on_next
+        assert dr.x_prefixed.len() == 1u64
+        assert dr.x_prefixed[0u64].name == "X-AD-TYPE"
+        assert dr.x_prefixed[0u64].value == "preroll"
+    } else {
+        assert false
+    }
+
+    let written: Vec<u8> = write_media_playlist(pl)?
+    let reparsed: MediaPlaylist = parse_media_playlist(written.view_of())?
+    assert reparsed == pl
+}
+
+test "parse_and_roundtrip_ll_hls_playlist" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:4\n#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=24.0,CAN-SKIP-DATERANGES=YES,HOLD-BACK=12.0,PART-HOLD-BACK=1.25,CAN-BLOCK-RELOAD=YES\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-MEDIA-SEQUENCE:500\n#EXT-X-SKIP:SKIPPED-SEGMENTS=10,RECENTLY-REMOVED-DATERANGES=\"dr-1\tdr-2\"\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXT-X-PART:DURATION=0.5,URI=\"seg510.0.m4s\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=0.5,URI=\"seg510.1.m4s\",BYTERANGE=\"24000@0\"\n#EXTINF:4.0,\nseg510.m4s\n#EXT-X-PART:DURATION=0.5,URI=\"seg511.0.m4s\",INDEPENDENT=YES\n#EXT-X-PART:DURATION=0.5,URI=\"seg511.1.m4s\",GAP=YES\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"seg511.2.m4s\",BYTERANGE-START=0,BYTERANGE-LENGTH=32768\n#EXT-X-RENDITION-REPORT:URI=\"../720p/live.m3u8\",LAST-MSN=511,LAST-PART=1\n#EXT-X-RENDITION-REPORT:URI=\"../480p/live.m3u8\",LAST-MSN=511,LAST-PART=1\n"
+
+    let pl: MediaPlaylist = parse_media_playlist(raw)?
+    assert pl.version == .Some(9u32)
+    assert pl.media_sequence == 500u64
+    assert !pl.end_list
+
+    let .Some(sc) = pl.server_control else { assert false; return }
+    assert sc.can_skip_until == .Some(24.0)
+    assert sc.can_skip_dateranges
+    assert sc.hold_back == .Some(12.0)
+    assert sc.part_hold_back == .Some(1.25)
+    assert sc.can_block_reload
+
+    let .Some(pi) = pl.part_inf else { assert false; return }
+    assert pi.part_target == 0.5
+
+    let .Some(sk) = pl.skip else { assert false; return }
+    assert sk.skipped_segments == 10u64
+    assert sk.recently_removed_dateranges == .Some("dr-1\tdr-2")
+
+    // Segment after SKIP=10 with MEDIA-SEQUENCE=500 must have MSN = 510!
+    assert pl.segments.len() == 1u64
+    assert pl.segments[0u64].media_sequence == 510u64
+    assert pl.segments[0u64].parts.len() == 2u64
+    assert pl.segments[0u64].parts[0u64].independent
+    assert pl.segments[0u64].parts[1u64].byte_range == .Some(ByteRange { length: 24000u64, offset: .Some(0u64) })
+
+    assert pl.trailing_parts.len() == 2u64
+    assert pl.trailing_parts[1u64].gap
+
+    assert pl.preload_hints.len() == 1u64
+    assert pl.preload_hints[0u64].hint_type == .Part
+    assert pl.preload_hints[0u64].uri == "seg511.2.m4s"
+    assert pl.preload_hints[0u64].byte_range_start == .Some(0u64)
+    assert pl.preload_hints[0u64].byte_range_length == .Some(32768u64)
+
+    assert pl.rendition_reports.len() == 2u64
+    assert pl.rendition_reports[0u64].last_msn == .Some(511u64)
+    assert pl.rendition_reports[0u64].last_part == .Some(1u64)
+
+    let written: Vec<u8> = write_media_playlist(pl)?
+    let reparsed: MediaPlaylist = parse_media_playlist(written.view_of())?
+    assert reparsed == pl
+}
+
+test "writer_custom_float_precision_and_validation" {
+    let pl: MediaPlaylist = MediaPlaylist.empty(3u64)
+    pl.version = .Some(6u32)
+    pl.playlist_type = .Some(.Vod)
+    pl.end_list = true
+    let seg: MediaSegment = MediaSegment.new("clip.ts", 2.5)
+    seg.title = .Some("part1")
+    pl.segments.push(seg)
+
+    let w: M3u8Writer = M3u8Writer.new()
+    w.set_float_precision(.Some(5u8))
+    w.write_media_playlist(pl)?
+    let out_s: str = w.finish_str()?
+    let out_b: [u8] = out_s
+    assert slice_starts_with(out_b, "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:2.50000,part1\nclip.ts\n#EXT-X-ENDLIST\n")
+
+    // Writer must reject newline injection in URI
+    let bad_pl: MediaPlaylist = MediaPlaylist.empty(4u64)
+    bad_pl.segments.push(MediaSegment.new("bad\nuri.ts", 4.0))
+    let rejected: bool = false
+    let _: Vec<u8> = write_media_playlist(bad_pl) catch {
+        HlsError.InvalidWriterInput => {
+            rejected = true
+            Vec.with_capacity<u8>(0u64)
+        }
+        _ => ?,
+    }
+    assert rejected
+
+    // Writer must reject CLOSED-CAPTIONS with URI or missing INSTREAM-ID
+    let bad_cc_pl: MasterPlaylist = MasterPlaylist.empty()
+    let bad_cc: AlternativeMedia = AlternativeMedia.new(.ClosedCaptions, "cc", "CC1")
+    bad_cc.uri = .Some("forbidden.m3u8")
+    bad_cc.instream_id = .Some(.CC(1u8))
+    bad_cc_pl.alternatives.push(bad_cc)
+    let cc_rejected: bool = false
+    let _: Vec<u8> = write_master_playlist(bad_cc_pl) catch {
+        HlsError.InvalidWriterInput => {
+            cc_rejected = true
+            Vec.with_capacity<u8>(0u64)
+        }
+        _ => ?,
+    }
+    assert cc_rejected
+}
+
+test "rfc8216_error_conditions_and_corruptions" {
+    // 1. Missing BANDWIDTH on #EXT-X-STREAM-INF
+    let e1: bool = false
+    let _ = parse_master_playlist("#EXTM3U\n#EXT-X-STREAM-INF:CODECS=\"avc1\"\nv.m3u8\n") catch {
+        HlsError.MissingAttribute { .. } => { e1 = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e1
+
+    // 2. #EXT-X-STREAM-INF missing following URI
+    let e2: bool = false
+    let _ = parse_master_playlist("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n") catch {
+        HlsError.MissingVariantUri { .. } => { e2 = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e2
+
+    // 3. #EXT-X-MEDIA CLOSED-CAPTIONS with URI forbidden
+    let e3: bool = false
+    let _ = parse_master_playlist("#EXTM3U\n#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"c\",INSTREAM-ID=\"CC1\",URI=\"bad.m3u8\"\n") catch {
+        HlsError.InvalidMediaTag { .. } => { e3 = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e3
+
+    // 4. #EXT-X-MEDIA FORCED on AUDIO forbidden
+    let e4: bool = false
+    let _ = parse_master_playlist("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"en\",FORCED=YES\n") catch {
+        HlsError.InvalidMediaTag { .. } => { e4 = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e4
+
+    // 5. #EXT-X-SESSION-DATA with both VALUE and URI forbidden
+    let e5: bool = false
+    let _ = parse_master_playlist("#EXTM3U\n#EXT-X-SESSION-DATA:DATA-ID=\"id\",VALUE=\"v\",URI=\"u\"\n") catch {
+        HlsError.InvalidSessionData { .. } => { e5 = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e5
+
+    // 6. Negative #EXTINF duration rejected
+    let e6: bool = false
+    let _ = parse_media_playlist("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:-1.0,\ns.ts\n") catch {
+        HlsError.InvalidExtInf { .. } => { e6 = true; MediaPlaylist.empty(0u64) }
+        _ => ?,
+    }
+    assert e6
+
+    // 7. Invalid hex IV rejected
+    let e7: bool = false
+    let _ = parse_media_playlist("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0xZZZZ\n#EXTINF:4.0,\ns.ts\n") catch {
+        HlsError.InvalidHexSequence { .. } => { e7 = true; MediaPlaylist.empty(0u64) }
+        _ => ?,
+    }
+    assert e7
+
+    // 8. Unquoted URI attribute on #EXT-X-MAP rejected
+    let e8: bool = false
+    let _ = parse_media_playlist("#EXTM3U\n#EXT-X-MAP:URI=init.mp4\n") catch {
+        HlsError.InvalidAttributeQuoting { .. } => { e8 = true; MediaPlaylist.empty(0u64) }
+        _ => ?,
+    }
+    assert e8
+}
+
+test "streaming_master_next_variant_and_edge_cases" {
+    // Master playlist with no trailing newline, blank lines, comments, and interleaved EXT-X-MEDIA
+    let raw: [u8] = "#EXTM3U\r\n\r\n# Comment\r\n#EXT-X-MEDIA:TYPE=VIDEO,GROUP-ID=\"v\",NAME=\"Main\",DEFAULT=YES,URI=\"v/main.m3u8\"\r\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,VIDEO=\"v\"\r\nv/main.m3u8\r\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=256000,URI=\"v/iframe.m3u8\""
+    let it: MasterStreamIter = MasterStreamIter.parse(raw)?
+    let .Some(v0) = it.next_variant()? else { assert false; return }
+    assert !v0.is_i_frame
+    assert v0.bandwidth == 1_280_000u64
+    assert v0.uri.eq_str(raw, "v/main.m3u8")
+
+    let .Some(v1) = it.next_variant()? else { assert false; return }
+    assert v1.is_i_frame
+    assert v1.bandwidth == 256_000u64
+    assert v1.uri.eq_str(raw, "v/iframe.m3u8")
+    assert it.next_variant()? is .None
+
+    // Media playlist without trailing newline and integer #EXTINF duration
+    let mraw: [u8] = "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg0.ts"
+    let mpl: MediaPlaylist = parse_media_playlist(mraw)?
+    assert mpl.segments.len() == 1u64
+    assert mpl.segments[0u64].duration == 10.0
+    assert mpl.segments[0u64].title is .None
+    assert mpl.segments[0u64].uri == "seg0.ts"
+}
+
+test "sample_aes_ctr_other_enums_and_multiple_dateranges" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:8\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:CUSTOM-TYPE\n#EXT-X-SKIP:SKIPPED-SEGMENTS=5\n#EXT-X-MEDIA-SEQUENCE:20\n#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI=\"skd://key1\",KEYFORMAT=\"com.apple.streamingkeydelivery\",KEYFORMATVERSIONS=\"1\"\n#EXT-X-DATERANGE:ID=\"dr-a\",START-DATE=\"2026-03-01T00:00:00.000Z\",END-DATE=\"2026-03-01T00:00:10.000Z\",DURATION=10.0,SCTE35-CMD=0xFC01,SCTE35-IN=0xFC02,X-TAG=\"v1\",CUSTOM=unq\n#EXT-X-DATERANGE:ID=\"dr-b\",START-DATE=\"2026-03-01T00:00:10.000Z\",DURATION=4.0\n#EXTINF:4.0,seg25\ns25.m4s\n#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://key2\"\n#EXTINF:4.0,\ns26.m4s\n#EXT-X-DATERANGE:ID=\"dr-tail\",START-DATE=\"2026-03-01T00:00:18.000Z\"\n#EXT-X-PRELOAD-HINT:TYPE=MAP,URI=\"next-init.mp4\"\n#EXT-X-ENDLIST\n"
+
+    let pl: MediaPlaylist = parse_media_playlist(raw)?
+    assert pl.playlist_type == .Some(.Other("CUSTOM-TYPE"))
+    // #EXT-X-SKIP before #EXT-X-MEDIA-SEQUENCE still produces MSN = 20 + 5 = 25!
+    assert pl.segments.len() == 2u64
+    assert pl.segments[0u64].media_sequence == 25u64
+    assert pl.segments[1u64].media_sequence == 26u64
+    if pl.segments[0u64].key is .Some(k0) {
+        assert k0.method == .SampleAesCtr
+        assert k0.keyformat == .Some("com.apple.streamingkeydelivery")
+    } else {
+        assert false
+    }
+    if pl.segments[1u64].key is .Some(k1) {
+        assert k1.method == .SampleAes
+    } else {
+        assert false
+    }
+    // dr-a emitted to pl.dateranges when dr-b replaced it, dr-b attached to seg 0, dr-tail flushed to pl.dateranges!
+    assert pl.segments[0u64].daterange is .Some(_)
+    assert pl.dateranges.len() == 2u64
+    assert pl.dateranges[0u64].id == "dr-a"
+    assert pl.dateranges[0u64].end_date is .Some(_)
+    assert pl.dateranges[0u64].scte35_cmd == .Some("0xFC01")
+    assert pl.dateranges[0u64].scte35_in == .Some("0xFC02")
+    assert pl.dateranges[0u64].x_prefixed.len() == 1u64
+    assert pl.dateranges[0u64].other_attributes.len() == 1u64
+    assert pl.dateranges[1u64].id == "dr-tail"
+
+    assert pl.preload_hints.len() == 1u64
+    assert pl.preload_hints[0u64].hint_type == .Map
+
+    // Round-trip through write_playlist(.Media(...))
+    let bytes: Vec<u8> = write_playlist(.Media(pl))?
+    let .Media(reparsed) = parse_playlist(bytes.view_of())? else { assert false; return }
+    assert reparsed.segments.len() == 2u64
+    assert reparsed.segments[0u64].media_sequence == 25u64
+    assert reparsed.preload_hints.len() == 1u64
+}
+
+test "master_other_enum_variants_and_write_playlist_dispatch" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-MEDIA:TYPE=CUSTOM-TYPE,GROUP-ID=\"g\",NAME=\"n\",INSTREAM-ID=\"CUSTOM-ID\",X-EXTRA=\"ok\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,HDCP-LEVEL=TYPE-0,CLOSED-CAPTIONS=CUSTOM-CC\nvar0.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,HDCP-LEVEL=FUTURE-HDCP\nvar1.m3u8\n"
+    let e_bad_instream: bool = false
+    let _ = parse_master_playlist(raw) catch {
+        // INSTREAM-ID is forbidden on non-CLOSED-CAPTIONS per RFC 8216
+        HlsError.InvalidMediaTag { .. } => { e_bad_instream = true; MasterPlaylist.empty() }
+        _ => ?,
+    }
+    assert e_bad_instream
+
+    let valid: [u8] = "#EXTM3U\n#EXT-X-MEDIA:TYPE=CUSTOM-TYPE,GROUP-ID=\"g\",NAME=\"n\",X-EXTRA=\"ok\"\n#EXT-X-MEDIA:TYPE=CLOSED-CAPTIONS,GROUP-ID=\"cc\",NAME=\"c\",INSTREAM-ID=\"CUSTOM-ID\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,HDCP-LEVEL=TYPE-0,CLOSED-CAPTIONS=CUSTOM-CC\nvar0.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,HDCP-LEVEL=FUTURE-HDCP\nvar1.m3u8\n"
+    let parsed: Playlist = parse_playlist(valid)?
+    if parsed is .Master(pl) {
+        assert pl.alternatives[0u64].media_type == .Other("CUSTOM-TYPE")
+        assert pl.alternatives[0u64].other_attributes.len() == 1u64
+        assert pl.alternatives[1u64].instream_id == .Some(.Other("CUSTOM-ID"))
+        assert pl.variants[0u64].hdcp_level == .Some(.Type0)
+        assert pl.variants[0u64].closed_captions == .Some(.Other("CUSTOM-CC"))
+        assert pl.variants[1u64].hdcp_level == .Some(.Other("FUTURE-HDCP"))
+    } else {
+        assert false
+    }
+
+    let encoded: Vec<u8> = write_playlist(parsed)?
+    let reparsed: Playlist = parse_playlist(encoded.view_of())?
+    assert reparsed == parsed
+}

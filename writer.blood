@@ -1,0 +1,916 @@
+/// Canonical RFC 8216 + Low-Latency HLS (LL-HLS) `#EXTM3U` Playlist Writer (`M3u8Writer`).
+///
+/// Emits spec-compliant Master and Media Playlists (including LL-HLS tags) that
+/// round-trip cleanly through both `hls_m3u8` and Rust `m3u8-rs 6.0.1`.
+namespace hls_m3u8
+
+// ---------------------------------------------------------------------------
+// Internal Validation & Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv fn check_no_newline(s: str) fails { HlsError } {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        if bs[i] == 10u8 || bs[i] == 13u8 {
+            fail .InvalidWriterInput
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_quoted_value(s: str) fails { HlsError } {
+    let bs: [u8] = s
+    let i: u64 = 0u64
+    let n: u64 = bs.len()
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 34u8 || b == 10u8 || b == 13u8 {
+            fail .InvalidWriterInput
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_unquoted_value(s: str) fails { HlsError } {
+    let bs: [u8] = s
+    let n: u64 = bs.len()
+    if n == 0u64 {
+        fail .InvalidWriterInput
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bs[i]
+        if b == 44u8 || b == 34u8 || b == 10u8 || b == 13u8 {
+            fail .InvalidWriterInput
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_quoted_attr(mut out: std.bytes.Bytes, prefix: str, val: str) fails { HlsError } {
+    check_quoted_value(val)?
+    out.push_str(prefix)
+    out.push_byte(61u8)
+    out.push_byte(34u8)
+    out.push_str(val)
+    out.push_byte(34u8)
+}
+
+priv fn push_f64_clean(mut out: std.bytes.Bytes, x: f64) fails { HlsError } {
+    if !x.is_finite() {
+        fail .InvalidWriterInput
+    }
+    let v: f64 = if x == 0.0 { 0.0 } else { x }
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, v)
+    out.push_str(tmp)
+}
+
+priv fn push_f64_fixed(mut out: std.bytes.Bytes, x: f64, decimals: u8) fails { HlsError } {
+    if !x.is_finite() {
+        fail .InvalidWriterInput
+    }
+    let neg: bool = x < 0.0
+    let ax: f64 = if neg { 0.0 - x } else { x }
+    let prec: u8 = if decimals > 6u8 { 6u8 } else { decimals }
+    let scale: u64 = 1u64
+    let pi: u8 = 0u8
+    while pi < prec {
+        scale = scale * 10u64
+        pi += 1u8
+    }
+    let scaled_f: f64 = ax * scale.to_f64() + 0.5
+    if scaled_f >= 1.8e19 {
+        // Fallback to shortest representation for extreme magnitudes
+        return push_f64_clean(mut out, x)?
+    }
+    let scaled: u64 = scaled_f.to_u64()
+    if neg && scaled > 0u64 {
+        out.push_byte(45u8)
+    }
+    let whole: u64 = scaled / scale
+    out.push_u64(whole)
+    if prec > 0u8 {
+        out.push_byte(46u8)
+        let frac: u64 = scaled % scale
+        let digits: [u8; 6] = [48u8; 6]
+        let di: u64 = prec.to_u64()
+        while di > 0u64 {
+            di -= 1u64
+            digits[di] = (48u64 + (frac % 10u64)).to_u8()
+            frac = frac / 10u64
+        }
+        let k: u64 = 0u64
+        while k < prec.to_u64() {
+            out.push_byte(digits[k])
+            k += 1u64
+        }
+    }
+}
+
+priv fn push_u32_padded(mut out: std.bytes.Bytes, val: u32, width: u64) {
+    let buf: [u8; 9] = [48u8; 9]
+    let v: u32 = val
+    let i: u64 = width
+    while i > 0u64 {
+        i -= 1u64
+        buf[i] = (48u32 + (v % 10u32)).to_u8()
+        v = v / 10u32
+    }
+    let k: u64 = 0u64
+    while k < width {
+        out.push_byte(buf[k])
+        k += 1u64
+    }
+}
+
+/// Format an `IsoDateTime` as canonical RFC 3339 (`YYYY-MM-DDThh:mm:ss.mmmZ` or `[+-]hh:mm`).
+pub fn push_iso8601(mut out: std.bytes.Bytes, dt: IsoDateTime) fails { HlsError } {
+    if dt.year < 0i32 || dt.year > 9999i32 || dt.month < 1u8 || dt.month > 12u8 {
+        fail .InvalidWriterInput
+    }
+    if dt.day < 1u8 || dt.day > days_in_month(dt.year, dt.month) {
+        fail .InvalidWriterInput
+    }
+    if dt.hour > 23u8 || dt.minute > 59u8 || dt.second > 59u8 || dt.nanos >= 1_000_000_000u32 {
+        fail .InvalidWriterInput
+    }
+    push_u32_padded(mut out, dt.year.to_u32(), 4u64)
+    out.push_byte(45u8)
+    push_u32_padded(mut out, dt.month.to_u32(), 2u64)
+    out.push_byte(45u8)
+    push_u32_padded(mut out, dt.day.to_u32(), 2u64)
+    out.push_byte(84u8)
+    push_u32_padded(mut out, dt.hour.to_u32(), 2u64)
+    out.push_byte(58u8)
+    push_u32_padded(mut out, dt.minute.to_u32(), 2u64)
+    out.push_byte(58u8)
+    push_u32_padded(mut out, dt.second.to_u32(), 2u64)
+    out.push_byte(46u8)
+    let sub_rem: u32 = dt.nanos % 1_000_000u32
+    if sub_rem == 0u32 {
+        push_u32_padded(mut out, dt.nanos / 1_000_000u32, 3u64)
+    } else {
+        push_u32_padded(mut out, dt.nanos, 9u64)
+    }
+    if dt.offset_seconds == 0i32 {
+        out.push_byte(90u8)
+    } else {
+        let neg: bool = dt.offset_seconds < 0i32
+        let abs_s: i32 = if neg { 0i32 - dt.offset_seconds } else { dt.offset_seconds }
+        let oh: u32 = (abs_s / 3600i32).to_u32()
+        let om: u32 = ((abs_s % 3600i32) / 60i32).to_u32()
+        if oh > 23u32 || om > 59u32 {
+            fail .InvalidWriterInput
+        }
+        out.push_byte(if neg { 45u8 } else { 43u8 })
+        push_u32_padded(mut out, oh, 2u64)
+        out.push_byte(58u8)
+        push_u32_padded(mut out, om, 2u64)
+    }
+}
+
+priv fn push_byterange_val(mut out: std.bytes.Bytes, br: ByteRange) {
+    out.push_u64(br.length)
+    if br.offset is .Some(off) {
+        out.push_byte(64u8)
+        out.push_u64(off)
+    }
+}
+
+priv fn push_ext_attrs(mut out: std.bytes.Bytes, attrs: Vec<ExtAttr>) fails { HlsError } {
+    let i: u64 = 0u64
+    let n: u64 = attrs.len()
+    while i < n {
+        let a: ExtAttr = attrs[i]
+        check_unquoted_value(a.name)?
+        out.push_byte(44u8)
+        out.push_str(a.name)
+        out.push_byte(61u8)
+        if a.quoted {
+            check_quoted_value(a.value)?
+            out.push_byte(34u8)
+            out.push_str(a.value)
+            out.push_byte(34u8)
+        } else {
+            check_unquoted_value(a.value)?
+            out.push_str(a.value)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_key_attrs(mut out: std.bytes.Bytes, k: Key) fails { HlsError } {
+    out.push_str("METHOD=")
+    match k.method {
+        .None => out.push_str("NONE"),
+        .Aes128 => out.push_str("AES-128"),
+        .SampleAes => out.push_str("SAMPLE-AES"),
+        .SampleAesCtr => out.push_str("SAMPLE-AES-CTR"),
+        .Other(s) => {
+            check_unquoted_value(s)?
+            out.push_str(s)
+        }
+    }
+    if k.uri is .Some(u) {
+        push_quoted_attr(mut out, ",URI", u)?
+    }
+    if k.iv is .Some(iv) {
+        check_unquoted_value(iv)?
+        out.push_str(",IV=")
+        out.push_str(iv)
+    }
+    if k.keyformat is .Some(kf) {
+        push_quoted_attr(mut out, ",KEYFORMAT", kf)?
+    }
+    if k.keyformatversions is .Some(kfv) {
+        push_quoted_attr(mut out, ",KEYFORMATVERSIONS", kfv)?
+    }
+}
+
+priv fn push_map_attrs(mut out: std.bytes.Bytes, m: Map) fails { HlsError } {
+    push_quoted_attr(mut out, "URI", m.uri)?
+    if m.byte_range is .Some(br) {
+        out.push_str(",BYTERANGE=\"")
+        push_byterange_val(mut out, br)
+        out.push_byte(34u8)
+    }
+    push_ext_attrs(mut out, m.other_attributes)?
+}
+
+priv fn push_start_tag(mut out: std.bytes.Bytes, s: Start) fails { HlsError } {
+    out.push_str("#EXT-X-START:TIME-OFFSET=")
+    push_f64_clean(mut out, s.time_offset)?
+    if s.precise is .Some(p) {
+        if p {
+            out.push_str(",PRECISE=YES")
+        } else {
+            out.push_str(",PRECISE=NO")
+        }
+    }
+    out.push_byte(10u8)
+}
+
+priv fn push_unknown_tag(mut out: std.bytes.Bytes, u: ExtTag) fails { HlsError } {
+    check_no_newline(u.tag)?
+    out.push_str("#EXT-")
+    out.push_str(u.tag)
+    if u.rest is .Some(r) {
+        check_no_newline(r)?
+        out.push_byte(58u8)
+        out.push_str(r)
+    }
+    out.push_byte(10u8)
+}
+
+// ---------------------------------------------------------------------------
+// Stateful `M3u8Writer`
+// ---------------------------------------------------------------------------
+
+/// Stateful canonical RFC 8216 + LL-HLS playlist serializer backed by `std.bytes.Bytes`.
+pub struct M3u8Writer {
+    pub buf: std.bytes.Bytes
+    /// Optional fixed decimal places for `#EXTINF` durations (`None` = shortest compact).
+    pub float_precision: Option<u8>
+}
+
+/// Construct a new `M3u8Writer` with shortest compact float formatting.
+pub fn M3u8Writer.new() -> M3u8Writer {
+    M3u8Writer { buf: std.bytes.Bytes.new(), float_precision: .None }
+}
+
+/// Construct a new `M3u8Writer` with preallocated byte capacity.
+pub fn M3u8Writer.with_capacity(cap: u64) -> M3u8Writer {
+    M3u8Writer { buf: std.bytes.Bytes.with_capacity(cap), float_precision: .None }
+}
+
+/// Configure fixed decimal precision (`0..=6`) for `#EXTINF` durations (or `.None` for compact).
+pub fn M3u8Writer.set_float_precision(mut w: M3u8Writer, prec: Option<u8>) {
+    w.float_precision = prec
+}
+
+/// Emit `#EXTM3U\n`.
+pub fn M3u8Writer.write_header(mut w: M3u8Writer) {
+    w.buf.push_str("#EXTM3U\n")
+}
+
+/// Emit `#EXT-X-VERSION:<v>\n`.
+pub fn M3u8Writer.write_version(mut w: M3u8Writer, version: u32) {
+    w.buf.push_str("#EXT-X-VERSION:")
+    w.buf.push_u64(version.to_u64())
+    w.buf.push_byte(10u8)
+}
+
+/// Emit `#EXT-X-INDEPENDENT-SEGMENTS\n`.
+pub fn M3u8Writer.write_independent_segments(mut w: M3u8Writer) {
+    w.buf.push_str("#EXT-X-INDEPENDENT-SEGMENTS\n")
+}
+
+/// Emit `#EXT-X-MEDIA:...` line.
+pub fn M3u8Writer.write_alternative_media(mut w: M3u8Writer, m: AlternativeMedia) fails { HlsError } {
+    if m.media_type == .ClosedCaptions && m.uri is .Some(_) {
+        fail .InvalidWriterInput
+    }
+    if m.media_type == .ClosedCaptions && m.instream_id is .None {
+        fail .InvalidWriterInput
+    }
+    if m.media_type != .ClosedCaptions && m.instream_id is .Some(_) {
+        fail .InvalidWriterInput
+    }
+    if m.media_type != .Subtitles && m.forced {
+        fail .InvalidWriterInput
+    }
+    w.buf.push_str("#EXT-X-MEDIA:TYPE=")
+    match m.media_type {
+        .Audio => w.buf.push_str("AUDIO"),
+        .Video => w.buf.push_str("VIDEO"),
+        .Subtitles => w.buf.push_str("SUBTITLES"),
+        .ClosedCaptions => w.buf.push_str("CLOSED-CAPTIONS"),
+        .Other(s) => {
+            check_unquoted_value(s)?
+            w.buf.push_str(s)
+        }
+    }
+    if m.uri is .Some(u) {
+        push_quoted_attr(mut w.buf, ",URI", u)?
+    }
+    push_quoted_attr(mut w.buf, ",GROUP-ID", m.group_id)?
+    if m.language is .Some(l) {
+        push_quoted_attr(mut w.buf, ",LANGUAGE", l)?
+    }
+    if m.assoc_language is .Some(al) {
+        push_quoted_attr(mut w.buf, ",ASSOC-LANGUAGE", al)?
+    }
+    push_quoted_attr(mut w.buf, ",NAME", m.name)?
+    if m.default {
+        w.buf.push_str(",DEFAULT=YES")
+    }
+    if m.autoselect {
+        w.buf.push_str(",AUTOSELECT=YES")
+    }
+    if m.forced && m.media_type == .Subtitles {
+        w.buf.push_str(",FORCED=YES")
+    }
+    if m.instream_id is .Some(iid) {
+        w.buf.push_str(",INSTREAM-ID=\"")
+        match iid {
+            .CC(n) => {
+                w.buf.push_str("CC")
+                w.buf.push_u64(n.to_u64())
+            }
+            .Service(n) => {
+                w.buf.push_str("SERVICE")
+                w.buf.push_u64(n.to_u64())
+            }
+            .Other(s) => {
+                check_quoted_value(s)?
+                w.buf.push_str(s)
+            }
+        }
+        w.buf.push_byte(34u8)
+    }
+    if m.characteristics is .Some(c) {
+        push_quoted_attr(mut w.buf, ",CHARACTERISTICS", c)?
+    }
+    if m.channels is .Some(ch) {
+        push_quoted_attr(mut w.buf, ",CHANNELS", ch)?
+    }
+    push_ext_attrs(mut w.buf, m.other_attributes)?
+    w.buf.push_byte(10u8)
+}
+
+priv fn push_variant_common_attrs(mut out: std.bytes.Bytes, v: VariantStream) fails { HlsError } {
+    out.push_str("BANDWIDTH=")
+    out.push_u64(v.bandwidth)
+    if v.average_bandwidth is .Some(abw) {
+        out.push_str(",AVERAGE-BANDWIDTH=")
+        out.push_u64(abw)
+    }
+    if v.codecs is .Some(c) {
+        push_quoted_attr(mut out, ",CODECS", c)?
+    }
+    if v.resolution is .Some(r) {
+        out.push_str(",RESOLUTION=")
+        out.push_u64(r.width)
+        out.push_byte(120u8)
+        out.push_u64(r.height)
+    }
+    if v.frame_rate is .Some(fr) {
+        if fr <= 0.0 || !fr.is_finite() {
+            fail .InvalidWriterInput
+        }
+        out.push_str(",FRAME-RATE=")
+        push_f64_clean(mut out, fr)?
+    }
+    if v.hdcp_level is .Some(hl) {
+        out.push_str(",HDCP-LEVEL=")
+        match hl {
+            .None => out.push_str("NONE"),
+            .Type0 => out.push_str("TYPE-0"),
+            .Type1 => out.push_str("TYPE-1"),
+            .Other(s) => {
+                check_unquoted_value(s)?
+                out.push_str(s)
+            }
+        }
+    }
+    if v.video is .Some(vid) {
+        push_quoted_attr(mut out, ",VIDEO", vid)?
+    }
+    if v.pathway_id is .Some(pid) {
+        push_quoted_attr(mut out, ",PATHWAY-ID", pid)?
+    }
+    push_ext_attrs(mut out, v.other_attributes)?
+}
+
+/// Emit `#EXT-X-STREAM-INF:...` + URI line, or `#EXT-X-I-FRAME-STREAM-INF:...`.
+pub fn M3u8Writer.write_variant(mut w: M3u8Writer, v: VariantStream) fails { HlsError } {
+    if v.is_i_frame {
+        w.buf.push_str("#EXT-X-I-FRAME-STREAM-INF:")
+        push_variant_common_attrs(mut w.buf, v)?
+        push_quoted_attr(mut w.buf, ",URI", v.uri)?
+        w.buf.push_byte(10u8)
+    } else {
+        let uri_bs: [u8] = v.uri
+        if uri_bs.len() == 0u64 {
+            fail .InvalidWriterInput
+        }
+        check_no_newline(v.uri)?
+        w.buf.push_str("#EXT-X-STREAM-INF:")
+        push_variant_common_attrs(mut w.buf, v)?
+        if v.audio is .Some(a) {
+            push_quoted_attr(mut w.buf, ",AUDIO", a)?
+        }
+        if v.subtitles is .Some(s) {
+            push_quoted_attr(mut w.buf, ",SUBTITLES", s)?
+        }
+        if v.closed_captions is .Some(cc) {
+            match cc {
+                .None => w.buf.push_str(",CLOSED-CAPTIONS=NONE"),
+                .GroupId(gid) => push_quoted_attr(mut w.buf, ",CLOSED-CAPTIONS", gid)?,
+                .Other(s) => {
+                    check_unquoted_value(s)?
+                    w.buf.push_str(",CLOSED-CAPTIONS=")
+                    w.buf.push_str(s)
+                }
+            }
+        }
+        w.buf.push_byte(10u8)
+        w.buf.push_str(v.uri)
+        w.buf.push_byte(10u8)
+    }
+}
+
+/// Emit `#EXT-X-SESSION-DATA:...`.
+pub fn M3u8Writer.write_session_data(mut w: M3u8Writer, sd: SessionData) fails { HlsError } {
+    w.buf.push_str("#EXT-X-SESSION-DATA:")
+    push_quoted_attr(mut w.buf, "DATA-ID", sd.data_id)?
+    match sd.field {
+        .Value(val) => push_quoted_attr(mut w.buf, ",VALUE", val)?,
+        .Uri(u) => push_quoted_attr(mut w.buf, ",URI", u)?,
+    }
+    if sd.language is .Some(l) {
+        push_quoted_attr(mut w.buf, ",LANGUAGE", l)?
+    }
+    if sd.format is .Some(fmt) {
+        check_unquoted_value(fmt)?
+        w.buf.push_str(",FORMAT=")
+        w.buf.push_str(fmt)
+    }
+    push_ext_attrs(mut w.buf, sd.other_attributes)?
+    w.buf.push_byte(10u8)
+}
+
+/// Emit `#EXT-X-SESSION-KEY:...`.
+pub fn M3u8Writer.write_session_key(mut w: M3u8Writer, sk: SessionKey) fails { HlsError } {
+    w.buf.push_str("#EXT-X-SESSION-KEY:")
+    push_key_attrs(mut w.buf, sk.key)?
+    w.buf.push_byte(10u8)
+}
+
+/// Emit `#EXT-X-CONTENT-STEERING:...`.
+pub fn M3u8Writer.write_content_steering(mut w: M3u8Writer, cs: ContentSteering) fails { HlsError } {
+    w.buf.push_str("#EXT-X-CONTENT-STEERING:")
+    push_quoted_attr(mut w.buf, "SERVER-URI", cs.server_uri)?
+    if cs.pathway_id is .Some(pid) {
+        push_quoted_attr(mut w.buf, ",PATHWAY-ID", pid)?
+    }
+    w.buf.push_byte(10u8)
+}
+
+/// Emit a complete `MasterPlaylist` into `w`.
+pub fn M3u8Writer.write_master_playlist(mut w: M3u8Writer, pl: MasterPlaylist) fails { HlsError } {
+    w.write_header()
+    if pl.version is .Some(v) {
+        w.write_version(v)
+    }
+    if pl.independent_segments {
+        w.write_independent_segments()
+    }
+    if pl.content_steering is .Some(cs) {
+        w.write_content_steering(cs)?
+    }
+    let ai: u64 = 0u64
+    while ai < pl.alternatives.len() {
+        w.write_alternative_media(pl.alternatives[ai])?
+        ai += 1u64
+    }
+    let vi: u64 = 0u64
+    while vi < pl.variants.len() {
+        w.write_variant(pl.variants[vi])?
+        vi += 1u64
+    }
+    let sdi: u64 = 0u64
+    while sdi < pl.session_data.len() {
+        w.write_session_data(pl.session_data[sdi])?
+        sdi += 1u64
+    }
+    let ski: u64 = 0u64
+    while ski < pl.session_key.len() {
+        w.write_session_key(pl.session_key[ski])?
+        ski += 1u64
+    }
+    if pl.start is .Some(st) {
+        push_start_tag(mut w.buf, st)?
+    }
+    let ui: u64 = 0u64
+    while ui < pl.unknown_tags.len() {
+        push_unknown_tag(mut w.buf, pl.unknown_tags[ui])?
+        ui += 1u64
+    }
+}
+
+priv fn push_daterange(mut out: std.bytes.Bytes, dr: DateRange) fails { HlsError } {
+    out.push_str("#EXT-X-DATERANGE:")
+    push_quoted_attr(mut out, "ID", dr.id)?
+    if dr.class is .Some(c) {
+        push_quoted_attr(mut out, ",CLASS", c)?
+    }
+    out.push_str(",START-DATE=\"")
+    push_iso8601(mut out, dr.start_date)?
+    out.push_byte(34u8)
+    if dr.end_date is .Some(ed) {
+        out.push_str(",END-DATE=\"")
+        push_iso8601(mut out, ed)?
+        out.push_byte(34u8)
+    }
+    if dr.duration is .Some(d) {
+        if d < 0.0 {
+            fail .InvalidWriterInput
+        }
+        out.push_str(",DURATION=")
+        push_f64_clean(mut out, d)?
+    }
+    if dr.planned_duration is .Some(pd) {
+        if pd < 0.0 {
+            fail .InvalidWriterInput
+        }
+        out.push_str(",PLANNED-DURATION=")
+        push_f64_clean(mut out, pd)?
+    }
+    if dr.scte35_cmd is .Some(s) {
+        check_unquoted_value(s)?
+        out.push_str(",SCTE35-CMD=")
+        out.push_str(s)
+    }
+    if dr.scte35_out is .Some(s) {
+        check_unquoted_value(s)?
+        out.push_str(",SCTE35-OUT=")
+        out.push_str(s)
+    }
+    if dr.scte35_in is .Some(s) {
+        check_unquoted_value(s)?
+        out.push_str(",SCTE35-IN=")
+        out.push_str(s)
+    }
+    push_ext_attrs(mut out, dr.x_prefixed)?
+    if dr.end_on_next {
+        out.push_str(",END-ON-NEXT=YES")
+    }
+    push_ext_attrs(mut out, dr.other_attributes)?
+    out.push_byte(10u8)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, p: Part) fails { HlsError } {
+    if p.duration < 0.0 || !p.duration.is_finite() {
+        fail .InvalidWriterInput
+    }
+    out.push_str("#EXT-X-PART:DURATION=")
+    push_f64_clean(mut out, p.duration)?
+    push_quoted_attr(mut out, ",URI", p.uri)?
+    if p.independent {
+        out.push_str(",INDEPENDENT=YES")
+    }
+    if p.byte_range is .Some(br) {
+        out.push_str(",BYTERANGE=\"")
+        push_byterange_val(mut out, br)
+        out.push_byte(34u8)
+    }
+    if p.gap {
+        out.push_str(",GAP=YES")
+    }
+    out.push_byte(10u8)
+}
+
+priv fn push_server_control(mut out: std.bytes.Bytes, sc: ServerControl) fails { HlsError } {
+    out.push_str("#EXT-X-SERVER-CONTROL:")
+    let first: bool = true
+    if sc.can_skip_until is .Some(v) {
+        if v < 0.0 {
+            fail .InvalidWriterInput
+        }
+        out.push_str("CAN-SKIP-UNTIL=")
+        push_f64_clean(mut out, v)?
+        first = false
+    }
+    if sc.can_skip_dateranges {
+        if !first { out.push_byte(44u8) }
+        out.push_str("CAN-SKIP-DATERANGES=YES")
+        first = false
+    }
+    if sc.hold_back is .Some(v) {
+        if v < 0.0 {
+            fail .InvalidWriterInput
+        }
+        if !first { out.push_byte(44u8) }
+        out.push_str("HOLD-BACK=")
+        push_f64_clean(mut out, v)?
+        first = false
+    }
+    if sc.part_hold_back is .Some(v) {
+        if v < 0.0 {
+            fail .InvalidWriterInput
+        }
+        if !first { out.push_byte(44u8) }
+        out.push_str("PART-HOLD-BACK=")
+        push_f64_clean(mut out, v)?
+        first = false
+    }
+    if sc.can_block_reload {
+        if !first { out.push_byte(44u8) }
+        out.push_str("CAN-BLOCK-RELOAD=YES")
+        first = false
+    }
+    if first {
+        // Must have at least one attribute
+        fail .InvalidWriterInput
+    }
+    out.push_byte(10u8)
+}
+
+priv fn push_preload_hint(mut out: std.bytes.Bytes, ph: PreloadHint) fails { HlsError } {
+    out.push_str("#EXT-X-PRELOAD-HINT:TYPE=")
+    match ph.hint_type {
+        .Part => out.push_str("PART"),
+        .Map => out.push_str("MAP"),
+        .Other(s) => {
+            check_unquoted_value(s)?
+            out.push_str(s)
+        }
+    }
+    push_quoted_attr(mut out, ",URI", ph.uri)?
+    if ph.byte_range_start is .Some(bs) {
+        out.push_str(",BYTERANGE-START=")
+        out.push_u64(bs)
+    }
+    if ph.byte_range_length is .Some(bl) {
+        out.push_str(",BYTERANGE-LENGTH=")
+        out.push_u64(bl)
+    }
+    out.push_byte(10u8)
+}
+
+priv fn push_rendition_report(mut out: std.bytes.Bytes, rr: RenditionReport) fails { HlsError } {
+    out.push_str("#EXT-X-RENDITION-REPORT:")
+    push_quoted_attr(mut out, "URI", rr.uri)?
+    if rr.last_msn is .Some(m) {
+        out.push_str(",LAST-MSN=")
+        out.push_u64(m)
+    }
+    if rr.last_part is .Some(p) {
+        out.push_str(",LAST-PART=")
+        out.push_u64(p)
+    }
+    out.push_byte(10u8)
+}
+
+/// Emit a single `MediaSegment` (with all its preceding tags and LL-HLS partial segments).
+pub fn M3u8Writer.write_segment(mut w: M3u8Writer, seg: MediaSegment) fails { HlsError } {
+    if seg.duration < 0.0 || !seg.duration.is_finite() {
+        fail .InvalidWriterInput
+    }
+    let uri_bs: [u8] = seg.uri
+    if uri_bs.len() == 0u64 {
+        fail .InvalidWriterInput
+    }
+    check_no_newline(seg.uri)?
+
+    if seg.map is .Some(m) {
+        w.buf.push_str("#EXT-X-MAP:")
+        push_map_attrs(mut w.buf, m)?
+        w.buf.push_byte(10u8)
+    }
+    if seg.byte_range is .Some(br) {
+        w.buf.push_str("#EXT-X-BYTERANGE:")
+        push_byterange_val(mut w.buf, br)
+        w.buf.push_byte(10u8)
+    }
+    if seg.discontinuity {
+        w.buf.push_str("#EXT-X-DISCONTINUITY\n")
+    }
+    if seg.key is .Some(k) {
+        w.buf.push_str("#EXT-X-KEY:")
+        push_key_attrs(mut w.buf, k)?
+        w.buf.push_byte(10u8)
+    }
+    if seg.program_date_time is .Some(pdt) {
+        w.buf.push_str("#EXT-X-PROGRAM-DATE-TIME:")
+        push_iso8601(mut w.buf, pdt)?
+        w.buf.push_byte(10u8)
+    }
+    if seg.daterange is .Some(dr) {
+        push_daterange(mut w.buf, dr)?
+    }
+    if seg.gap {
+        w.buf.push_str("#EXT-X-GAP\n")
+    }
+    if seg.bitrate is .Some(br) {
+        w.buf.push_str("#EXT-X-BITRATE:")
+        w.buf.push_u64(br)
+        w.buf.push_byte(10u8)
+    }
+    let ui: u64 = 0u64
+    while ui < seg.unknown_tags.len() {
+        push_unknown_tag(mut w.buf, seg.unknown_tags[ui])?
+        ui += 1u64
+    }
+    let pi: u64 = 0u64
+    while pi < seg.parts.len() {
+        push_part(mut w.buf, seg.parts[pi])?
+        pi += 1u64
+    }
+
+    w.buf.push_str("#EXTINF:")
+    match w.float_precision {
+        .Some(prec) => push_f64_fixed(mut w.buf, seg.duration, prec)?,
+        .None => push_f64_clean(mut w.buf, seg.duration)?,
+    }
+    w.buf.push_byte(44u8)
+    if seg.title is .Some(t) {
+        check_no_newline(t)?
+        w.buf.push_str(t)
+    }
+    w.buf.push_byte(10u8)
+    w.buf.push_str(seg.uri)
+    w.buf.push_byte(10u8)
+}
+
+/// Emit a complete `MediaPlaylist` (RFC 8216 + LL-HLS) into `w`.
+pub fn M3u8Writer.write_media_playlist(mut w: M3u8Writer, pl: MediaPlaylist) fails { HlsError } {
+    w.write_header()
+    if pl.version is .Some(v) {
+        w.write_version(v)
+    }
+    if pl.independent_segments {
+        w.write_independent_segments()
+    }
+    w.buf.push_str("#EXT-X-TARGETDURATION:")
+    w.buf.push_u64(pl.target_duration)
+    w.buf.push_byte(10u8)
+
+    if pl.media_sequence != 0u64 {
+        w.buf.push_str("#EXT-X-MEDIA-SEQUENCE:")
+        w.buf.push_u64(pl.media_sequence)
+        w.buf.push_byte(10u8)
+    }
+    if pl.discontinuity_sequence != 0u64 {
+        w.buf.push_str("#EXT-X-DISCONTINUITY-SEQUENCE:")
+        w.buf.push_u64(pl.discontinuity_sequence)
+        w.buf.push_byte(10u8)
+    }
+    if pl.playlist_type is .Some(pt) {
+        w.buf.push_str("#EXT-X-PLAYLIST-TYPE:")
+        match pt {
+            .Event => w.buf.push_str("EVENT"),
+            .Vod => w.buf.push_str("VOD"),
+            .Other(s) => {
+                check_no_newline(s)?
+                w.buf.push_str(s)
+            }
+        }
+        w.buf.push_byte(10u8)
+    }
+    if pl.i_frames_only {
+        w.buf.push_str("#EXT-X-I-FRAMES-ONLY\n")
+    }
+    if pl.start is .Some(st) {
+        push_start_tag(mut w.buf, st)?
+    }
+    if pl.server_control is .Some(sc) {
+        push_server_control(mut w.buf, sc)?
+    }
+    if pl.part_inf is .Some(pi) {
+        if pi.part_target <= 0.0 || !pi.part_target.is_finite() {
+            fail .InvalidWriterInput
+        }
+        w.buf.push_str("#EXT-X-PART-INF:PART-TARGET=")
+        push_f64_clean(mut w.buf, pi.part_target)?
+        w.buf.push_byte(10u8)
+    }
+    if pl.skip is .Some(sk) {
+        w.buf.push_str("#EXT-X-SKIP:SKIPPED-SEGMENTS=")
+        w.buf.push_u64(sk.skipped_segments)
+        if sk.recently_removed_dateranges is .Some(rd) {
+            push_quoted_attr(mut w.buf, ",RECENTLY-REMOVED-DATERANGES", rd)?
+        }
+        w.buf.push_byte(10u8)
+    }
+
+    let si: u64 = 0u64
+    while si < pl.segments.len() {
+        w.write_segment(pl.segments[si])?
+        si += 1u64
+    }
+    let tpi: u64 = 0u64
+    while tpi < pl.trailing_parts.len() {
+        push_part(mut w.buf, pl.trailing_parts[tpi])?
+        tpi += 1u64
+    }
+    let phi: u64 = 0u64
+    while phi < pl.preload_hints.len() {
+        push_preload_hint(mut w.buf, pl.preload_hints[phi])?
+        phi += 1u64
+    }
+    let rri: u64 = 0u64
+    while rri < pl.rendition_reports.len() {
+        push_rendition_report(mut w.buf, pl.rendition_reports[rri])?
+        rri += 1u64
+    }
+    let dri: u64 = 0u64
+    while dri < pl.dateranges.len() {
+        push_daterange(mut w.buf, pl.dateranges[dri])?
+        dri += 1u64
+    }
+    let ui: u64 = 0u64
+    while ui < pl.unknown_tags.len() {
+        push_unknown_tag(mut w.buf, pl.unknown_tags[ui])?
+        ui += 1u64
+    }
+    if pl.end_list {
+        w.buf.push_str("#EXT-X-ENDLIST\n")
+    }
+}
+
+/// Emit either a Master or Media `Playlist` into `w`.
+pub fn M3u8Writer.write_playlist(mut w: M3u8Writer, pl: Playlist) fails { HlsError } {
+    match pl {
+        .Master(m) => w.write_master_playlist(m)?,
+        .Media(m) => w.write_media_playlist(m)?,
+    }
+}
+
+/// Finalize `w` and return the UTF-8 playlist bytes as `Vec<u8>`.
+pub fn M3u8Writer.finish(move w: M3u8Writer) -> Vec<u8> {
+    w.buf.into_vec()
+}
+
+/// Borrow the serialized bytes without consuming `w`.
+pub fn M3u8Writer.view_bytes(w: M3u8Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Finalize `w` and return the playlist as a UTF-8 `str`.
+pub fn M3u8Writer.finish_str(move w: M3u8Writer) -> str fails { HlsError } {
+    try {
+        w.buf.into_str()?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: at },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-Level Convenience Serialization Functions
+// ---------------------------------------------------------------------------
+
+/// Serialize a `MasterPlaylist` into canonical RFC 8216 UTF-8 bytes.
+pub fn write_master_playlist(pl: MasterPlaylist) -> Vec<u8> fails { HlsError } {
+    let w: M3u8Writer = M3u8Writer.new()
+    w.write_master_playlist(pl)?
+    w.finish()
+}
+
+/// Serialize a `MediaPlaylist` into canonical RFC 8216 + LL-HLS UTF-8 bytes.
+pub fn write_media_playlist(pl: MediaPlaylist) -> Vec<u8> fails { HlsError } {
+    let w: M3u8Writer = M3u8Writer.new()
+    w.write_media_playlist(pl)?
+    w.finish()
+}
+
+/// Serialize any `Playlist` (Master or Media) into canonical RFC 8216 + LL-HLS UTF-8 bytes.
+pub fn write_playlist(pl: Playlist) -> Vec<u8> fails { HlsError } {
+    let w: M3u8Writer = M3u8Writer.new()
+    w.write_playlist(pl)?
+    w.finish()
+}

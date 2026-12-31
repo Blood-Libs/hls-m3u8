@@ -1,0 +1,327 @@
+/// Unit tests for `lexer.blood`: `M3u8LineIter`, `AttrListIter` (`@derive(Copy)`),
+/// numeric/resolution/byte-range/hex/ISO-8601 parsers, and `PlaylistKind` detection.
+namespace hls_m3u8
+
+test "line_iter_crlf_lf_bom_comments_and_no_trailing_nl" {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    // UTF-8 BOM
+    raw.push_byte(0xEFu8)
+    raw.push_byte(0xBBu8)
+    raw.push_byte(0xBFu8)
+    raw.push_str("#EXTM3U\r\n")
+    raw.push_str("   \r\n")
+    raw.push_str("# simple comment\n")
+    raw.push_str("#EXT-X-VERSION:7\r\n")
+    raw.push_str("#EXT-X-ENDLIST\n")
+    raw.push_str("seg0.ts")
+    let src: [u8] = raw.view_of()
+
+    let it: M3u8LineIter = M3u8LineIter.new(src)
+    let .Some(l1) = it.next() else { assert false; return }
+    assert l1.line_no == 1u32
+    assert l1.kind == .Tag
+    assert l1.name.eq_str(src, "#EXTM3U")
+    assert l1.value is .None
+
+    let .Some(l2) = it.next() else { assert false; return }
+    assert l2.line_no == 2u32
+    assert l2.kind == .Empty
+
+    let .Some(l3) = it.next() else { assert false; return }
+    assert l3.line_no == 3u32
+    assert l3.kind == .Comment
+    assert l3.name.eq_str(src, " simple comment")
+
+    let .Some(l4) = it.next() else { assert false; return }
+    assert l4.line_no == 4u32
+    assert l4.kind == .Tag
+    assert l4.name.eq_str(src, "#EXT-X-VERSION")
+    let .Some(v4) = l4.value else { assert false; return }
+    assert v4.eq_str(src, "7")
+
+    let .Some(l5) = it.next() else { assert false; return }
+    assert l5.line_no == 5u32
+    assert l5.kind == .Tag
+    assert l5.name.eq_str(src, "#EXT-X-ENDLIST")
+    assert l5.value is .None
+
+    let .Some(l6) = it.next() else { assert false; return }
+    assert l6.line_no == 6u32
+    assert l6.kind == .Uri
+    assert l6.name.eq_str(src, "seg0.ts")
+
+    assert it.next() is .None
+}
+
+test "attr_list_iter_copy_quoted_commas_hex_res_floats" {
+    let s: str = "BANDWIDTH=8500000,AVERAGE-BANDWIDTH=7200000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=59.94,IV=0x00112233445566778899aabbccddeeff,DEFAULT=YES"
+    let src: [u8] = s
+    let it: AttrListIter = AttrListIter.from_bytes(src)
+    // Verify AttrListIter is Copy: cloning by value yields an independent cursor.
+    let copy_it: AttrListIter = it
+
+    let .Some(a1) = it.next()? else { assert false; return }
+    assert a1.name.eq_str(src, "BANDWIDTH")
+    assert !a1.quoted
+    assert parse_u64_span(src, a1.value, 1u32)? == 8_500_000u64
+
+    let .Some(a2) = it.next()? else { assert false; return }
+    assert a2.name.eq_str(src, "AVERAGE-BANDWIDTH")
+    assert parse_u64_span(src, a2.value, 1u32)? == 7_200_000u64
+
+    let .Some(a3) = it.next()? else { assert false; return }
+    assert a3.name.eq_str(src, "CODECS")
+    assert a3.quoted
+    assert a3.value.eq_str(src, "avc1.640028,mp4a.40.2")
+
+    let .Some(a4) = it.next()? else { assert false; return }
+    assert a4.name.eq_str(src, "RESOLUTION")
+    let res: Resolution = parse_resolution_span(src, a4.value, 1u32)?
+    assert res == Resolution { width: 1920u64, height: 1080u64 }
+
+    let .Some(a5) = it.next()? else { assert false; return }
+    assert a5.name.eq_str(src, "FRAME-RATE")
+    let fr: f64 = parse_f64_span(src, a5.value, 1u32)?
+    assert fr > 59.939 && fr < 59.941
+
+    let .Some(a6) = it.next()? else { assert false; return }
+    assert a6.name.eq_str(src, "IV")
+    let iv: [u8; 16] = parse_hex_iv_16(src, a6.value, 1u32)?
+    assert iv[0u64] == 0x00u8
+    assert iv[1u64] == 0x11u8
+    assert iv[15u64] == 0xFFu8
+
+    let .Some(a7) = it.next()? else { assert false; return }
+    assert a7.name.eq_str(src, "DEFAULT")
+    assert parse_yes_no_span(src, a7.value, 1u32)?
+
+    assert it.next()? is .None
+
+    // Original copy still starts from the first attribute
+    let .Some(c1) = copy_it.next()? else { assert false; return }
+    assert c1.name.eq_str(src, "BANDWIDTH")
+}
+
+test "attr_list_errors_unterminated_and_malformed" {
+    let bad1: [u8] = "CODECS=\"avc1.640028"
+    let it1: AttrListIter = AttrListIter.from_bytes(bad1)
+    let got_unterm: bool = false
+    let _ = it1.next() catch {
+        HlsError.UnterminatedQuote { .. } => {
+            got_unterm = true
+            .None
+        }
+        _ => ?,
+    }
+    assert got_unterm
+
+    let bad2: [u8] = "BANDWIDTH"
+    let it2: AttrListIter = AttrListIter.from_bytes(bad2)
+    let got_malformed: bool = false
+    let _ = it2.next() catch {
+        HlsError.MalformedAttribute { .. } => {
+            got_malformed = true
+            .None
+        }
+        _ => ?,
+    }
+    assert got_malformed
+
+    let bad3: [u8] = "A=1,,B=2"
+    let it3: AttrListIter = AttrListIter.from_bytes(bad3)
+    assert it3.next()? is .Some(_)
+    let got_double_comma: bool = false
+    let _ = it3.next() catch {
+        HlsError.MalformedAttribute { .. } => {
+            got_double_comma = true
+            .None
+        }
+        _ => ?,
+    }
+    assert got_double_comma
+}
+
+test "byterange_hex_iv_and_floats" {
+    let br1_src: [u8] = "75232@1024"
+    let br1: ByteRange = parse_byterange_span(br1_src, Span.new(0u64, br1_src.len()), 1u32)?
+    assert br1 == ByteRange { length: 75232u64, offset: .Some(1024u64) }
+
+    let br2_src: [u8] = "69864"
+    let br2: ByteRange = parse_byterange_span(br2_src, Span.new(0u64, br2_src.len()), 1u32)?
+    assert br2 == ByteRange { length: 69864u64, offset: .None }
+
+    // Short hex IV (right-aligned in 16 bytes)
+    let iv_src: [u8] = "0x1A2B"
+    let iv: [u8; 16] = parse_hex_iv_16(iv_src, Span.new(0u64, iv_src.len()), 1u32)?
+    assert iv[0u64] == 0u8
+    assert iv[13u64] == 0u8
+    assert iv[14u64] == 0x1Au8
+    assert iv[15u64] == 0x2Bu8
+
+    // Exact dyadic f64 and f32 bits
+    let f1: [u8] = "3.25"
+    let v64: f64 = parse_f64_span(f1, Span.new(0u64, f1.len()), 1u32)?
+    let v32: f32 = parse_f32_span(f1, Span.new(0u64, f1.len()), 1u32)?
+    assert v64 == 3.25
+    assert v32 == 3.25f32
+
+    let fneg: [u8] = "-12.5"
+    assert parse_f64_span(fneg, Span.new(0u64, fneg.len()), 1u32)? == -12.5
+
+    // > 15 digits fallback via std.num.parse_f64_bytes
+    let flong: [u8] = "1234567890.12345678"
+    let vlong: f64 = parse_f64_span(flong, Span.new(0u64, flong.len()), 1u32)?
+    assert vlong > 1234567890.123 && vlong < 1234567890.124
+}
+
+test "iso8601_rfc3339_parsing_and_unix_timestamps" {
+    let s1: [u8] = "1970-01-01T00:00:00Z"
+    let dt1: IsoDateTime = parse_iso8601_span(s1, Span.new(0u64, s1.len()), 1u32)?
+    assert dt1.to_unix_seconds() == 0i64
+    assert dt1.to_unix_millis() == 0i64
+
+    // 2026-01-15T12:00:00.250Z -> 1768478400s, 1768478400250ms
+    let s2: [u8] = "2026-01-15T12:00:00.250Z"
+    let dt2: IsoDateTime = parse_iso8601_span(s2, Span.new(0u64, s2.len()), 1u32)?
+    assert dt2.year == 2026i32 && dt2.month == 1u8 && dt2.day == 15u8
+    assert dt2.hour == 12u8 && dt2.minute == 0u8 && dt2.second == 0u8
+    assert dt2.nanos == 250_000_000u32
+    assert dt2.offset_seconds == 0i32
+    assert dt2.to_unix_seconds() == 1_768_478_400i64
+    assert dt2.to_unix_millis() == 1_768_478_400_250i64
+
+    // Same instant in +08:00 timezone: 2026-01-15T20:00:00.250+08:00
+    let s3: [u8] = "2026-01-15T20:00:00.250+08:00"
+    let dt3: IsoDateTime = parse_iso8601_span(s3, Span.new(0u64, s3.len()), 1u32)?
+    assert dt3.offset_seconds == 28_800i32
+    assert dt3.to_unix_millis() == dt2.to_unix_millis()
+
+    // Leap day 2024-02-29 valid, non-leap 2023-02-29 invalid
+    let leap_ok: [u8] = "2024-02-29T23:59:59Z"
+    let dt_leap: IsoDateTime = parse_iso8601_span(leap_ok, Span.new(0u64, leap_ok.len()), 1u32)?
+    assert dt_leap.day == 29u8
+
+    let leap_bad: [u8] = "2023-02-29T00:00:00Z"
+    let bad_caught: bool = false
+    let _ = parse_iso8601_span(leap_bad, Span.new(0u64, leap_bad.len()), 1u32) catch {
+        HlsError.InvalidDateTime { .. } => {
+            bad_caught = true
+            dt1
+        }
+        _ => ?,
+    }
+    assert bad_caught
+}
+
+test "playlist_kind_detection_and_media_sequence_disambiguation" {
+    let master: [u8] = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"EN\"\n"
+    assert detect_playlist_kind(master)? == .Master
+    assert is_master_playlist(master)
+
+    // Crucial disambiguation: #EXT-X-MEDIA-SEQUENCE must classify as Media, NOT Master!
+    let media_seq: [u8] = "#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-MEDIA-SEQUENCE:42\n#EXT-X-TARGETDURATION:6\n"
+    assert detect_playlist_kind(media_seq)? == .Media
+    assert !is_master_playlist(media_seq)
+
+    // Content Steering -> Master
+    let steering: [u8] = "#EXTM3U\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"https://cdn.example/steer\"\n"
+    assert detect_playlist_kind(steering)? == .Master
+
+    // LL-HLS Server Control -> Media
+    let llhls: [u8] = "#EXTM3U\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,PART-HOLD-BACK=1.5\n"
+    assert detect_playlist_kind(llhls)? == .Media
+
+    // Empty #EXTM3U defaults to Media
+    let empty_m3u: [u8] = "#EXTM3U\n"
+    assert detect_playlist_kind(empty_m3u)? == .Media
+
+    // Missing #EXTM3U fails
+    assert !is_master_playlist("not a playlist\n")
+    let missing_err: bool = false
+    let _ = detect_playlist_kind("hello") catch {
+        HlsError.MissingExtM3u => {
+            missing_err = true
+            .Media
+        }
+        _ => ?,
+    }
+    assert missing_err
+}
+
+test "numeric_overflow_resolution_byterange_and_utf8_errors" {
+    // u64 overflow: 99999999999999999999 (> u64::MAX)
+    let ovf_src: [u8] = "99999999999999999999"
+    let got_ovf: bool = false
+    let _ = parse_u64_span(ovf_src, Span.new(0u64, ovf_src.len()), 1u32) catch {
+        HlsError.IntegerOverflow => { got_ovf = true; 0u64 }
+        _ => ?,
+    }
+    assert got_ovf
+
+    // Bad resolution missing 'x' or non-numeric height
+    let bad_res: [u8] = "1920X1080"
+    let got_res: bool = false
+    let _ = parse_resolution_span(bad_res, Span.new(0u64, bad_res.len()), 1u32) catch {
+        HlsError.InvalidResolution { .. } => { got_res = true; Resolution { width: 0u64, height: 0u64 } }
+        _ => ?,
+    }
+    assert got_res
+
+    // Bad byte range with trailing '@'
+    let bad_br: [u8] = "1024@"
+    let got_br: bool = false
+    let _ = parse_byterange_span(bad_br, Span.new(0u64, bad_br.len()), 1u32) catch {
+        HlsError.InvalidByteRange { .. } => { got_br = true; ByteRange { length: 0u64, offset: .None } }
+        _ => ?,
+    }
+    assert got_br
+
+    // Hex IV exceeding 32 hex digits (> 16 bytes)
+    let long_iv: [u8] = "0x00112233445566778899aabbccddeeff00"
+    let got_iv: bool = false
+    let _ = parse_hex_iv_16(long_iv, Span.new(0u64, long_iv.len()), 1u32) catch {
+        HlsError.InvalidHexSequence { .. } => { got_iv = true; [0u8; 16] }
+        _ => ?,
+    }
+    assert got_iv
+
+    // UTF-8 validator: valid multibyte UTF-8 passes, lone continuation byte fails
+    let ok_utf8: [u8] = [0xC3u8, 0xA9u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x8Eu8, 0xACu8]
+    validate_utf8_span(ok_utf8, Span.new(0u64, ok_utf8.len()))?
+
+    let bad_utf8: [u8] = [0x41u8, 0xFFu8, 0x42u8]
+    let got_utf8: bool = false
+    let _ = validate_utf8_span(bad_utf8, Span.new(0u64, bad_utf8.len())) catch {
+        HlsError.InvalidUtf8 { offset } => {
+            assert offset == 1u64
+            got_utf8 = true
+        }
+        _ => ?,
+    }
+    assert got_utf8
+}
+
+test "iso8601_negative_offset_nanoseconds_and_invalid_fields" {
+    let s1: [u8] = "2025-12-31T23:59:59.123456789-05:30"
+    let dt1: IsoDateTime = parse_iso8601_span(s1, Span.new(0u64, s1.len()), 1u32)?
+    assert dt1.year == 2025i32 && dt1.month == 12u8 && dt1.day == 31u8
+    assert dt1.hour == 23u8 && dt1.minute == 59u8 && dt1.second == 59u8
+    assert dt1.nanos == 123_456_789u32
+    assert dt1.offset_seconds == -(5i32 * 3600i32 + 30i32 * 60i32)
+
+    // Round-trip format with push_iso8601
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_iso8601(mut out, dt1)?
+    let out_b: [u8] = out.view_of()
+    let dt2: IsoDateTime = parse_iso8601_span(out_b, Span.new(0u64, out_b.len()), 1u32)?
+    assert dt2 == dt1
+
+    // Out-of-range hour (24) fails
+    let bad_h: [u8] = "2025-05-01T24:00:00Z"
+    let got_bad: bool = false
+    let _ = parse_iso8601_span(bad_h, Span.new(0u64, bad_h.len()), 1u32) catch {
+        HlsError.InvalidDateTime { .. } => { got_bad = true; dt1 }
+        _ => ?,
+    }
+    assert got_bad
+}

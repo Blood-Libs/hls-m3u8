@@ -1,0 +1,409 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `AttrListIter`,
+/// `M3u8LineIter`, `MasterStreamIter`, and `SegmentIter`, plus `std.Tape`
+/// round-trip property suites and zero-trap fuzzing on arbitrary/mutated bytes.
+namespace hls_m3u8
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_attr_and_line_walk(buf: [u8]) -> u64 fails { HlsError } {
+    let kind: PlaylistKind = detect_playlist_kind(buf)?
+    let acc: u64 = if kind == .Master { 1u64 } else { 2u64 }
+    let lit: M3u8LineIter = M3u8LineIter.new(buf)
+    loop {
+        let .Some(ln) = lit.next() else { break }
+        acc = acc + ln.line_no.to_u64() + ln.raw.len()
+        if ln.kind == .Tag {
+            if ln.value is .Some(vsp) {
+                if ln.name.eq_str(buf, "#EXT-X-STREAM-INF") || ln.name.eq_str(buf, "#EXT-X-MEDIA") {
+                    let ait: AttrListIter = AttrListIter.new(buf, vsp, ln.line_no)
+                    loop {
+                        let .Some(a) = ait.next()? else { break }
+                        acc = acc + a.name.len() + a.value.len() + (if a.quoted { 1u64 } else { 0u64 })
+                    }
+                }
+            }
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_master_walk(buf: [u8]) -> u64 fails { HlsError } {
+    let it: MasterStreamIter = MasterStreamIter.parse(buf)?
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .Version(v) => { acc = acc + v.to_u64() }
+            .IndependentSegments => { acc = acc + 7u64 }
+            .Start(s) => { acc = acc + s.time_offset.to_bits() + (if s.is_precise() { 1u64 } else { 0u64 }) }
+            .Variant(v) => {
+                acc = acc + v.bandwidth + v.uri.len()
+                if v.average_bandwidth is .Some(ab) { acc = acc + ab }
+                if v.resolution is .Some(r) { acc = acc + r.width + r.height }
+                if v.frame_rate is .Some(fr) { acc = acc + fr.to_bits() }
+                if v.codecs is .Some(c) { acc = acc + c.len() }
+                if v.pathway_id is .Some(p) { acc = acc + p.len() }
+            }
+            .Media(m) => {
+                acc = acc + m.media_type.kind.to_code().to_u64() + m.group_id.len() + m.name.len()
+                if m.uri is .Some(u) { acc = acc + u.len() }
+                if m.language is .Some(l) { acc = acc + l.len() }
+                if m.channels is .Some(ch) { acc = acc + ch.len() }
+            }
+            .SessionData(sd) => {
+                acc = acc + sd.data_id.len()
+                match sd.field {
+                    .Value(v) => { acc = acc + v.len() }
+                    .Uri(u) => { acc = acc + u.len() }
+                }
+            }
+            .SessionKey(sk) => {
+                acc = acc + sk.method.kind.to_code().to_u64()
+                if sk.iv is .Some(ivsp) {
+                    let iv: [u8; 16] = parse_hex_iv_16(buf, ivsp, 1u32)?
+                    acc = acc + iv[15u64].to_u64()
+                }
+            }
+            .ContentSteering(cs) => {
+                acc = acc + cs.server_uri.len()
+            }
+            .Unknown(u) => {
+                acc = acc + u.tag.len()
+            }
+        }
+    }
+    let hdr: MasterHeader = it.header()
+    if hdr.independent_segments { acc = acc + 1u64 }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_media_walk(buf: [u8]) -> u64 fails { HlsError } {
+    let it: SegmentIter = SegmentIter.parse(buf)?
+    let acc: u64 = 0u64
+    loop {
+        let .Some(ev) = it.next_event()? else { break }
+        match ev {
+            .Segment(s) => {
+                acc = acc + s.media_sequence + s.discontinuity_sequence + s.uri.len()
+                    + std.f32.to_bits(s.duration_f32).to_u64()
+                    + s.duration.to_bits()
+                if s.title is .Some(t) { acc = acc + t.len() }
+                if s.byte_range is .Some(br) {
+                    acc = acc + br.length
+                    if br.offset is .Some(o) { acc = acc + o }
+                }
+                if s.discontinuity { acc = acc + 13u64 }
+                if s.gap { acc = acc + 17u64 }
+                if s.bitrate is .Some(b) { acc = acc + b }
+                if s.key is .Some(k) { acc = acc + k.method.kind.to_code().to_u64() }
+                if s.map is .Some(m) { acc = acc + m.uri.len() }
+                if s.program_date_time is .Some(pdt) { acc = acc + pdt.to_unix_millis().to_u64() }
+                if s.daterange is .Some(dr) { acc = acc + dr.id.len() + dr.start_date.to_unix_millis().to_u64() }
+            }
+            .Part(p) => { acc = acc + p.uri.len() + p.duration.to_bits() }
+            .PreloadHint(ph) => { acc = acc + ph.uri.len() }
+            .RenditionReport(rr) => { acc = acc + rr.uri.len() }
+            .Skip(sk) => { acc = acc + sk.skipped_segments }
+            .ServerControl(sc) => {
+                if sc.can_block_reload { acc = acc + 1u64 }
+                if sc.part_hold_back is .Some(v) { acc = acc + v.to_bits() }
+            }
+            .PartInf(pi) => { acc = acc + pi.part_target.to_bits() }
+            .DateRange(dr) => { acc = acc + dr.id.len() }
+            .EndList => { acc = acc + 99u64 }
+            .Unknown(u) => { acc = acc + u.tag.len() }
+        }
+    }
+    let hdr: MediaHeader = it.header()
+    acc + hdr.target_duration + hdr.media_sequence + (if hdr.end_list { 1u64 } else { 0u64 })
+}
+
+test "budget_zero_alloc_master_and_attr_iter" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-CONTENT-STEERING:SERVER-URI=\"https://cdn.example/steer\",PATHWAY-ID=\"A\"\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"a/en.m3u8\",GROUP-ID=\"aud\",LANGUAGE=\"en\",NAME=\"English\",DEFAULT=YES,AUTOSELECT=YES,CHANNELS=\"2\"\n#EXT-X-MEDIA:TYPE=SUBTITLES,URI=\"s/en.m3u8\",GROUP-ID=\"sub\",LANGUAGE=\"en\",NAME=\"English\",FORCED=NO\n#EXT-X-STREAM-INF:BANDWIDTH=6000000,AVERAGE-BANDWIDTH=5200000,CODECS=\"avc1.640028,mp4a.40.2\",RESOLUTION=1920x1080,FRAME-RATE=60.0,HDCP-LEVEL=TYPE-0,AUDIO=\"aud\",SUBTITLES=\"sub\",CLOSED-CAPTIONS=NONE,PATHWAY-ID=\"A\"\n1080p/index.m3u8\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=500000,CODECS=\"avc1.640028\",RESOLUTION=1920x1080,URI=\"1080p/iframe.m3u8\"\n#EXT-X-SESSION-DATA:DATA-ID=\"com.example.id\",VALUE=\"budget-proof\",LANGUAGE=\"en\"\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"https://keys.example/k\",IV=0x000102030405060708090a0b0c0d0e0f\n#EXT-X-START:TIME-OFFSET=2.5,PRECISE=YES\n"
+
+    assert zero_alloc_attr_and_line_walk(raw)? > 0u64
+    assert zero_alloc_master_walk(raw)? > 0u64
+}
+
+test "budget_zero_alloc_media_and_llhls_segment_iter" {
+    let raw: [u8] = "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-INDEPENDENT-SEGMENTS\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:200\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-SERVER-CONTROL:CAN-SKIP-UNTIL=24.0,HOLD-BACK=12.0,PART-HOLD-BACK=1.5,CAN-BLOCK-RELOAD=YES\n#EXT-X-PART-INF:PART-TARGET=0.5\n#EXT-X-SKIP:SKIPPED-SEGMENTS=4\n#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"800@0\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"https://k.example/1\",IV=0x000000000000000000000000000000cc\n#EXT-X-PROGRAM-DATE-TIME:2026-06-01T10:00:00.000Z\n#EXT-X-DATERANGE:ID=\"s1\",START-DATE=\"2026-06-01T10:00:00.000Z\",DURATION=4.0\n#EXT-X-BYTERANGE:32000@800\n#EXT-X-BITRATE:3200\n#EXT-X-PART:DURATION=0.5,URI=\"p0.m4s\",INDEPENDENT=YES\n#EXTINF:4.0,seg-a\nseg204.m4s\n#EXT-X-DISCONTINUITY\n#EXT-X-GAP\n#EXTINF:2.5,\nseg205.m4s\n#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"p1.m4s\",BYTERANGE-START=0,BYTERANGE-LENGTH=16384\n#EXT-X-RENDITION-REPORT:URI=\"../low/live.m3u8\",LAST-MSN=205,LAST-PART=0\n#EXT-X-ENDLIST\n"
+
+    assert zero_alloc_attr_and_line_walk(raw)? > 0u64
+    assert zero_alloc_media_walk(raw)? > 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Round-Trip Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn draw_ident(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 2u64 + t.pick(max_len)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(36u64)
+        let ch: u8 = if pick < 26u64 { (97u64 + pick).to_u8() } else { (48u64 + (pick - 26u64)).to_u8() }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_str() catch {
+        std.Malformed { .. } => "id",
+    }
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    out
+}
+
+test "prop_master_playlist_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let fps_choices: [f64; 4] = [24.0, 25.0, 30.0, 60.0]
+    let res_w: [u64; 4] = [640u64, 1280u64, 1920u64, 3840u64]
+    let res_h: [u64; 4] = [360u64, 720u64, 1080u64, 2160u64]
+
+    for _ in 0u64..12u64 {
+        let pl: MasterPlaylist = MasterPlaylist.empty()
+        pl.version = .Some((4u64 + t.pick(5u64)).to_u32())
+        pl.independent_segments = t.pick(2u64) == 1u64
+        if t.pick(2u64) == 1u64 {
+            pl.start = .Some(Start {
+                time_offset: (t.pick(40u64).to_f64() - 20.0) * 0.5,
+                precise: .Some(t.pick(2u64) == 1u64),
+            })
+        }
+
+        let n_alts: u64 = 1u64 + t.pick(3u64)
+        let ai: u64 = 0u64
+        while ai < n_alts {
+            let gid: str = draw_ident(mut t, 6u64)
+            let nm: str = draw_ident(mut t, 6u64)
+            let m: AlternativeMedia = AlternativeMedia.new(.Audio, gid, nm)
+            m.uri = .Some(draw_ident(mut t, 8u64))
+            m.language = .Some("en")
+            m.default = ai == 0u64
+            m.autoselect = true
+            pl.alternatives.push(m)
+            ai += 1u64
+        }
+
+        let n_vars: u64 = 1u64 + t.pick(5u64)
+        let vi: u64 = 0u64
+        while vi < n_vars {
+            let ri: u64 = t.pick(4u64)
+            let uri_s: str = draw_ident(mut t, 10u64)
+            let bw: u64 = 500_000u64 + t.pick(12_000_000u64)
+            let v: VariantStream = VariantStream.new(uri_s, bw)
+            v.is_i_frame = vi == n_vars - 1u64 && t.pick(2u64) == 1u64
+            v.average_bandwidth = .Some(bw - 100_000u64)
+            v.codecs = .Some("avc1.640028,mp4a.40.2")
+            v.resolution = .Some(Resolution { width: res_w[ri], height: res_h[ri] })
+            v.frame_rate = .Some(fps_choices[t.pick(4u64)])
+            v.hdcp_level = match t.pick(3u64) {
+                0u64 => .Some(.None),
+                1u64 => .Some(.Type0),
+                _ => .Some(.Type1),
+            }
+            if !v.is_i_frame {
+                v.closed_captions = .Some(.None)
+            }
+            pl.variants.push(v)
+            vi += 1u64
+        }
+
+        let encoded: Vec<u8> = write_master_playlist(pl)?
+        assert detect_playlist_kind(encoded.view_of())? == .Master
+        let reparsed: MasterPlaylist = parse_master_playlist(encoded.view_of())?
+        assert reparsed == pl
+        assert zero_alloc_master_walk(encoded.view_of())? > 0u64
+    }
+}
+
+test "prop_media_and_llhls_playlist_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let durs: [f64; 6] = [1.75, 2.5, 3.25, 4.0, 5.5, 6.0]
+
+    for _ in 0u64..12u64 {
+        let pl: MediaPlaylist = MediaPlaylist.empty(6u64)
+        pl.version = .Some(7u32)
+        pl.media_sequence = t.pick(5000u64)
+        pl.discontinuity_sequence = t.pick(20u64)
+        pl.independent_segments = t.pick(2u64) == 1u64
+        pl.end_list = t.pick(2u64) == 1u64
+        pl.playlist_type = if pl.end_list { .Some(.Vod) } else { .Some(.Event) }
+
+        let is_ll: bool = t.pick(2u64) == 1u64
+        if is_ll {
+            pl.server_control = .Some(ServerControl {
+                can_skip_until: .Some(24.0),
+                can_skip_dateranges: true,
+                hold_back: .Some(12.0),
+                part_hold_back: .Some(1.5),
+                can_block_reload: true,
+            })
+            pl.part_inf = .Some(PartInf { part_target: 0.5 })
+        }
+
+        let n_segs: u64 = 1u64 + t.pick(12u64)
+        let si: u64 = 0u64
+        while si < n_segs {
+            let dur: f64 = durs[t.pick(6u64)]
+            let seg: MediaSegment = MediaSegment.new(draw_ident(mut t, 8u64), dur)
+            seg.media_sequence = pl.media_sequence + si
+            if t.pick(2u64) == 1u64 {
+                seg.title = .Some(draw_ident(mut t, 6u64))
+            }
+            if t.pick(3u64) == 0u64 {
+                seg.byte_range = .Some(ByteRange {
+                    length: 1024u64 + t.pick(65536u64),
+                    offset: if t.pick(2u64) == 1u64 { .Some(t.pick(100000u64)) } else { .None },
+                })
+            }
+            if si == 0u64 {
+                seg.map = .Some(Map {
+                    uri: "init.mp4",
+                    byte_range: .Some(ByteRange { length: 720u64, offset: .Some(0u64) }),
+                    other_attributes: [],
+                })
+                seg.key = .Some(Key {
+                    method: .Aes128,
+                    uri: .Some("https://keys.example/k"),
+                    iv: .Some("0x00000000000000000000000000000001"),
+                    keyformat: .None,
+                    keyformatversions: .None,
+                })
+            }
+            if si > 0u64 && t.pick(4u64) == 0u64 {
+                seg.discontinuity = true
+            }
+            if t.pick(3u64) == 0u64 {
+                seg.program_date_time = .Some(IsoDateTime {
+                    year: 2026i32,
+                    month: 1u8,
+                    day: 15u8,
+                    hour: 12u8,
+                    minute: (si % 60u64).to_u8(),
+                    second: 0u8,
+                    nanos: 0u32,
+                    offset_seconds: 0i32,
+                })
+            }
+            if is_ll && t.pick(2u64) == 1u64 {
+                seg.parts.push(Part {
+                    uri: draw_ident(mut t, 6u64),
+                    duration: 0.5,
+                    independent: true,
+                    byte_range: .None,
+                    gap: false,
+                })
+            }
+            pl.segments.push(seg)
+            si += 1u64
+        }
+
+        let encoded: Vec<u8> = write_media_playlist(pl)?
+        assert detect_playlist_kind(encoded.view_of())? == .Media
+        let reparsed: MediaPlaylist = parse_media_playlist(encoded.view_of())?
+        assert reparsed == pl
+        assert zero_alloc_media_walk(encoded.view_of())? > 0u64
+    }
+}
+
+priv fn fuzz_try_all(buf: [u8]) -> u64 {
+    let r1: u64 = zero_alloc_master_walk(buf) catch {
+        HlsError.MissingExtM3u
+        | HlsError.MalformedAttribute { .. }
+        | HlsError.UnterminatedQuote { .. }
+        | HlsError.MissingAttribute { .. }
+        | HlsError.InvalidAttributeQuoting { .. }
+        | HlsError.InvalidAttributeValue { .. }
+        | HlsError.InvalidNumber { .. }
+        | HlsError.IntegerOverflow
+        | HlsError.InvalidResolution { .. }
+        | HlsError.InvalidByteRange { .. }
+        | HlsError.InvalidHexSequence { .. }
+        | HlsError.InvalidDateTime { .. }
+        | HlsError.InvalidExtInf { .. }
+        | HlsError.MissingVariantUri { .. }
+        | HlsError.InvalidMediaTag { .. }
+        | HlsError.InvalidSessionData { .. }
+        | HlsError.InvalidUtf8 { .. }
+        | HlsError.InvalidWriterInput => 0u64,
+    }
+    let r2: u64 = zero_alloc_media_walk(buf) catch {
+        HlsError.MissingExtM3u
+        | HlsError.MalformedAttribute { .. }
+        | HlsError.UnterminatedQuote { .. }
+        | HlsError.MissingAttribute { .. }
+        | HlsError.InvalidAttributeQuoting { .. }
+        | HlsError.InvalidAttributeValue { .. }
+        | HlsError.InvalidNumber { .. }
+        | HlsError.IntegerOverflow
+        | HlsError.InvalidResolution { .. }
+        | HlsError.InvalidByteRange { .. }
+        | HlsError.InvalidHexSequence { .. }
+        | HlsError.InvalidDateTime { .. }
+        | HlsError.InvalidExtInf { .. }
+        | HlsError.MissingVariantUri { .. }
+        | HlsError.InvalidMediaTag { .. }
+        | HlsError.InvalidSessionData { .. }
+        | HlsError.InvalidUtf8 { .. }
+        | HlsError.InvalidWriterInput => 0u64,
+    }
+    r1 ^ r2
+}
+
+test "fuzz_arbitrary_and_mutated_playlists_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base_master: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"EN\",URI=\"a.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720,CODECS=\"avc1.64001f\"\nv.m3u8\n"
+    let base_media: [u8] = "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MAP:URI=\"i.mp4\",BYTERANGE=\"512@0\"\n#EXT-X-KEY:METHOD=AES-128,URI=\"k\",IV=0x01\n#EXT-X-PROGRAM-DATE-TIME:2026-01-15T12:00:00Z\n#EXTINF:4.0,seg0\ns0.m4s\n#EXT-X-ENDLIST\n"
+
+    assert zero_alloc_master_walk(base_master)? > 0u64
+    assert zero_alloc_media_walk(base_media)? > 0u64
+
+    let completed: u64 = 0u64
+    for _ in 0u64..40u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 180u64)
+        let _ = fuzz_try_all(raw.view_of())
+
+        // Mutate master
+        let m1: Vec<u8> = base_master.to_vec()
+        let f1: u64 = 1u64 + t.pick(6u64)
+        let i: u64 = 0u64
+        while i < f1 {
+            let pos: u64 = t.pick(m1.len())
+            m1[pos] = t.pick(256u64).to_u8()
+            i += 1u64
+        }
+        let trunc1: u64 = t.pick(m1.len() + 1u64)
+        let _ = fuzz_try_all(m1.view_of()[0u64..trunc1])
+
+        // Mutate media
+        let m2: Vec<u8> = base_media.to_vec()
+        let f2: u64 = 1u64 + t.pick(6u64)
+        let j: u64 = 0u64
+        while j < f2 {
+            let pos: u64 = t.pick(m2.len())
+            m2[pos] = t.pick(256u64).to_u8()
+            j += 1u64
+        }
+        let trunc2: u64 = t.pick(m2.len() + 1u64)
+        let _ = fuzz_try_all(m2.view_of()[0u64..trunc2])
+        completed += 1u64
+    }
+    assert completed == 40u64
+}

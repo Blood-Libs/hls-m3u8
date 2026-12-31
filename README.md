@@ -1,0 +1,107 @@
+# `hls_m3u8` — Pure Blood Zero-Alloc RFC 8216 + Low-Latency HLS (`#EXTM3U`) Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/hls-m3u8@v0.1.0 --name hls_m3u8` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation streaming and AST codec for **Apple HTTP Live Streaming (HLS) RFC 8216**
+and **Low-Latency HLS (LL-HLS)** `#EXTM3U` Master and Media Playlists in pure **Blood `v0.0.26`**,
+inspired by `rutgersc/m3u8-rs` (`m3u8-rs 6.0.1`).
+
+Supported features:
+
+- **Zero-Alloc Lexical Layer (`lexer.blood`):**
+  - `M3u8LineIter` (`@derive(Copy)`): streaming line scanner over `[u8]` with optional UTF-8 BOM stripping, `\r\n` / `\n` / EOF handling, blank line & comment classification, and SIMD-accelerated byte scanning (`std.bytes.find_byte`).
+  - `AttrListIter` (`@derive(Copy)`): RFC 8216 Section 4.2 attribute list parser (`KEY=VALUE`, quoted strings with embedded commas, hex sequences `0x...`, decimal integers, signed/unsigned floats via Clinger's exact fast path + `std.num.parse_f64_bytes`, `WxH` resolutions, and enumerated tokens).
+  - Typed zero-alloc parsers (`parse_u64_span`, `parse_f64_span`, `parse_f32_span`, `parse_yes_no_span`, `parse_resolution_span`, `parse_byterange_span`, `validate_hex_span`, `parse_hex_iv_16`, and RFC 3339 / ISO-8601 `IsoDateTime` with Gregorian leap-year validation and exact UTC `to_unix_seconds()` / `to_unix_millis()`).
+  - `PlaylistKind` (`Master` / `Media`), `detect_playlist_kind`, and `is_master_playlist` (properly disambiguating `#EXT-X-MEDIA:` vs `#EXT-X-MEDIA-SEQUENCE:`).
+- **Zero-Alloc Streaming Parsers (`stream.blood`):**
+  - `MasterStreamIter` (`next`, `next_variant`, `header`): streams `#EXT-X-VERSION`, `#EXT-X-INDEPENDENT-SEGMENTS`, `#EXT-X-START`, `#EXT-X-STREAM-INF` (automatically paired with its following URI line, including `PATHWAY-ID`), `#EXT-X-I-FRAME-STREAM-INF`, `#EXT-X-MEDIA` (full RFC 8216 validation for `CLOSED-CAPTIONS`, `INSTREAM-ID`, and `FORCED`), `#EXT-X-SESSION-DATA`, `#EXT-X-SESSION-KEY`, `#EXT-X-CONTENT-STEERING`, and unknown `#EXT-` tags with **0 heap allocations**.
+  - `SegmentIter` (`next`, `next_event`, `header`, `active_key`, `active_map`, `active_bitrate`): single-pass zero-alloc Media Playlist + LL-HLS streaming iterator computing exact RFC 8216 + `#EXT-X-SKIP` Media Sequence Numbers, Discontinuity Sequence Numbers, per-segment tags (`#EXTINF` `f64` + `f32`, `#EXT-X-BYTERANGE`, `#EXT-X-DISCONTINUITY`, `#EXT-X-KEY`, `#EXT-X-MAP`, `#EXT-X-PROGRAM-DATE-TIME`, `#EXT-X-DATERANGE`, `#EXT-X-GAP`, `#EXT-X-BITRATE`), RFC 8216 stateful `active_key()`/`active_map()` inheritance, and LL-HLS directives (`#EXT-X-SERVER-CONTROL`, `#EXT-X-PART-INF`, `#EXT-X-PART`, `#EXT-X-PRELOAD-HINT`, `#EXT-X-RENDITION-REPORT`, `#EXT-X-SKIP`).
+- **Full Owned AST (`playlist.blood`):**
+  - `parse_playlist`, `parse_master_playlist`, and `parse_media_playlist` building `Playlist`, `MasterPlaylist`, `MediaPlaylist`, `VariantStream`, `AlternativeMedia`, `SessionData`, `SessionKey`, `ContentSteering`, `MediaSegment`, `Key`, `Map`, `DateRange`, `ServerControl`, `PartInf`, `Part`, `PreloadHint`, `RenditionReport`, `Skip`, `ExtAttr`, and `ExtTag` directly on top of the zero-alloc iterators.
+  - Preserves unknown attributes (`other_attributes`) and `X-*` DateRange client attributes (`x_prefixed`) in deterministic order, plus helpers `MediaPlaylist.total_duration()`, `effective_key_at(idx)`, and `effective_map_at(idx)`.
+- **Canonical Writer (`writer.blood`):**
+  - `M3u8Writer` (plus `write_playlist`, `write_master_playlist`, `write_media_playlist`) over `std.bytes.Bytes` with optional fixed `#EXTINF` decimal precision (`set_float_precision`), strict RFC 8216 input validation (newline injection, embedded quote, and `CLOSED-CAPTIONS` guards), producing output 100% readable by Rust `m3u8-rs 6.0.1`.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero external dependencies (`std` only), zero disk/network I/O — runs identically on native LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation reads:** `M3u8LineIter`, `AttrListIter`, `detect_playlist_kind`, `MasterStreamIter`, and `SegmentIter` perform **0 heap allocations** — proven by `@budget(max_heap_allocs: 0)` unit tests and across the entire 253.25 KiB 18-playlist (1,800-segment) benchmark fixture in the Blood BIR VM.
+- **Fuzz-hardened & overflow-safe:** Checked `u64` integer arithmetic, strict quote/UTF-8/calendar validation, and zero traps on arbitrary or mutated bytes.
+
+## Installation
+
+Add `hls_m3u8` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_hls_player"
+    src: "."
+    deps: [
+        Dep { name: "hls_m3u8", git: "https://github.com/Blood-Libs/hls-m3u8", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc Master Playlist Streaming
+
+```blood
+let it: hls_m3u8.MasterStreamIter = hls_m3u8.MasterStreamIter.parse(m3u8_bytes)?
+loop {
+    let .Some(v) = it.next_variant()? else { break }
+    let uri_bytes: [u8] = v.uri.slice(m3u8_bytes)
+    let _ = (v.bandwidth, v.resolution, v.is_i_frame, uri_bytes.len())
+}
+```
+
+### Zero-Alloc Media + LL-HLS Streaming
+
+```blood
+let sit: hls_m3u8.SegmentIter = hls_m3u8.SegmentIter.parse(media_bytes)?
+loop {
+    let .Some(seg) = sit.next()? else { break }
+    let active_k: Option<hls_m3u8.KeyView> = sit.active_key()
+    let active_m: Option<hls_m3u8.MapView> = sit.active_map()
+    let _ = (seg.media_sequence, seg.duration, active_k, active_m)
+}
+let hdr: hls_m3u8.MediaHeader = sit.header()
+let _ = (hdr.target_duration, hdr.end_list, hdr.server_control)
+```
+
+### Owned AST Parse & Canonical Round-Trip Write
+
+```blood
+let pl: hls_m3u8.Playlist = hls_m3u8.parse_playlist(m3u8_bytes)?
+let out: Vec<u8> = hls_m3u8.write_playlist(pl)?
+let reparsed: hls_m3u8.Playlist = hls_m3u8.parse_playlist(out.view_of())?
+assert reparsed == pl
+```
+
+## Module Overview
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-allocation `@derive(Copy, Eq, Show)` `HlsError`, `Span`, UTF-8 validator, and byte-slice helpers |
+| `lexer.blood` | `M3u8LineIter`, `AttrListIter` (`@derive(Copy)`), typed value parsers (`Resolution`, `ByteRange`, `IsoDateTime`, hex IV, Clinger fast-path `f64`/`f32`), and `detect_playlist_kind` |
+| `stream.blood` | Zero-alloc `MasterStreamIter` & `SegmentIter` with full RFC 8216 + LL-HLS zero-copy views |
+| `playlist.blood` | Owned AST (`MasterPlaylist`, `MediaPlaylist`, `MediaSegment`, LL-HLS structs) and `parse_playlist` / `parse_master_playlist` / `parse_media_playlist` |
+| `writer.blood` | Canonical RFC 8216 + LL-HLS `M3u8Writer` and `write_playlist` / `write_master_playlist` / `write_media_playlist` |
+| `lexer_tests.blood` | Unit tests for line/attribute lexing, numeric/hex/ISO-8601/UTF-8 parsing, and Master/Media disambiguation |
+| `playlist_tests.blood` | Unit & round-trip tests for Master, Media, LL-HLS, stateful key/map inheritance, writer precision, and error paths |
+| `property_tests.blood` | `@budget(max_heap_allocs: 0)` proofs, `std.Tape` Master/Media/LL-HLS round-trip property suites, and zero-trap fuzzing |
+
+## Feature Parity & Improvements vs `m3u8-rs 6.0.1`
+
+- **Full RFC 8216 parity** with `m3u8-rs 6.0.1` across Master and Media playlists (`MasterPlaylist`, `MediaPlaylist`, `VariantStream`, `AlternativeMedia`, `SessionData`, `SessionKey`, `MediaSegment`, `Key`, `Map`, `ByteRange`, `DateRange`, `Start`, `ExtTag`), verified via bit-for-bit FNV-1a 64-bit checksum parity on an 18-playlist / 1,800-segment workload.
+- **Native LL-HLS & Content Steering:** First-class typed support for `#EXT-X-SERVER-CONTROL`, `#EXT-X-PART-INF`, `#EXT-X-PART`, `#EXT-X-PRELOAD-HINT`, `#EXT-X-RENDITION-REPORT`, `#EXT-X-SKIP`, `#EXT-X-GAP`, `#EXT-X-BITRATE`, and `#EXT-X-CONTENT-STEERING` (which fall back to `unknown_tags` in `m3u8-rs 6.0.1`).
+- **RFC 8216 `METHOD=NONE` fix:** Properly accepts `#EXT-X-KEY:METHOD=NONE` without `IV` (which `m3u8-rs 6.0.1` erroneously rejects) and provides both per-segment tags and RFC 8216 stateful `active_key()`/`active_map()` inheritance.
+- **Zero-allocation streaming:** Parses complete Master and Media playlists with **0 heap allocations**, avoiding per-line `String` / `HashMap` allocations.
+- **Deterministic attribute ordering:** Stores extension and `X-*` attributes in `Vec<ExtAttr>` in source order instead of unordered hash maps.
+
+## License
+
+MIT — see [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md).

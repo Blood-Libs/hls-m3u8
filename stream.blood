@@ -1,0 +1,1701 @@
+/// Zero-allocation streaming parsers (`MasterStreamIter`, `SegmentIter`) and
+/// `@derive(Copy, Eq, Show)` zero-copy views for RFC 8216 + Low-Latency HLS (LL-HLS).
+///
+/// Every parser function and iterator step in this module performs **0 heap allocations**
+/// (proven via `@budget(max_heap_allocs: 0)` in `property_tests.blood`).
+namespace hls_m3u8
+
+// ---------------------------------------------------------------------------
+// Shared Zero-Copy Enums & Views
+// ---------------------------------------------------------------------------
+
+/// `#EXT-X-START:TIME-OFFSET=<sec>[,PRECISE=YES|NO]` (RFC 8216 Section 4.3.5.2).
+@derive(Copy, Eq, Show)
+pub struct Start {
+    /// Preferred start offset in seconds (positive from start, negative from end).
+    pub time_offset: f64
+    /// Explicit `PRECISE` attribute (`Some(true)` for `YES`, `Some(false)` for `NO`, `None` if omitted).
+    pub precise: Option<bool>
+}
+
+/// Return effective boolean value of `Start.precise` (RFC 8216 default is `false`).
+@inline(always)
+pub fn Start.is_precise(s: Start) -> bool {
+    match s.precise {
+        .Some(v) => v,
+        .None => false,
+    }
+}
+
+/// Discriminant for `HDCP-LEVEL` on `#EXT-X-STREAM-INF` / `#EXT-X-I-FRAME-STREAM-INF`.
+@derive(Copy, Eq, Show)
+pub enum HdcpLevelKind {
+    None
+    Type0
+    Type1
+    Other
+}
+
+/// Zero-copy view of `HDCP-LEVEL`.
+@derive(Copy, Eq, Show)
+pub struct HdcpLevelView {
+    pub kind: HdcpLevelKind
+    pub raw: Span
+}
+
+/// Stable discriminant code (`0=NONE, 1=TYPE-0, 2=TYPE-1, 3=Other`).
+@inline(always)
+pub fn HdcpLevelKind.to_code(k: HdcpLevelKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Type0 => 1u8,
+        .Type1 => 2u8,
+        .Other => 3u8,
+    }
+}
+
+/// Zero-copy view of `CLOSED-CAPTIONS` on `#EXT-X-STREAM-INF`.
+@derive(Copy, Eq, Show)
+pub enum ClosedCaptionsView {
+    /// `CLOSED-CAPTIONS=NONE` (unquoted).
+    None
+    /// `CLOSED-CAPTIONS="<group-id>"` (quoted).
+    GroupId(Span)
+    /// Unquoted non-`NONE` enumerated value.
+    Other(Span)
+}
+
+/// Discriminant for `TYPE` on `#EXT-X-MEDIA`.
+@derive(Copy, Eq, Show)
+pub enum MediaTypeKind {
+    Audio
+    Video
+    Subtitles
+    ClosedCaptions
+    Other
+}
+
+/// Zero-copy view of `#EXT-X-MEDIA` `TYPE`.
+@derive(Copy, Eq, Show)
+pub struct MediaTypeView {
+    pub kind: MediaTypeKind
+    pub raw: Span
+}
+
+/// Stable discriminant code (`0=AUDIO, 1=VIDEO, 2=SUBTITLES, 3=CLOSED-CAPTIONS, 4=Other`).
+@inline(always)
+pub fn MediaTypeKind.to_code(k: MediaTypeKind) -> u8 {
+    match k {
+        .Audio => 0u8,
+        .Video => 1u8,
+        .Subtitles => 2u8,
+        .ClosedCaptions => 3u8,
+        .Other => 4u8,
+    }
+}
+
+/// Zero-copy view of `#EXT-X-MEDIA` `INSTREAM-ID`.
+@derive(Copy, Eq, Show)
+pub enum InstreamIdView {
+    /// CEA-608 closed caption channel (`CC1`..`CC4`).
+    CC(u8)
+    /// CEA-708 closed caption service (`SERVICE1`..`SERVICE63`).
+    Service(u8)
+    /// Unrecognized `INSTREAM-ID` token.
+    Other(Span)
+}
+
+/// Discriminant for `METHOD` on `#EXT-X-KEY` / `#EXT-X-SESSION-KEY`.
+@derive(Copy, Eq, Show)
+pub enum KeyMethodKind {
+    None
+    Aes128
+    SampleAes
+    SampleAesCtr
+    Other
+}
+
+/// Zero-copy view of `#EXT-X-KEY` `METHOD`.
+@derive(Copy, Eq, Show)
+pub struct KeyMethodView {
+    pub kind: KeyMethodKind
+    pub raw: Span
+}
+
+/// Stable discriminant code (`0=NONE, 1=AES-128, 2=SAMPLE-AES, 3=SAMPLE-AES-CTR, 4=Other`).
+@inline(always)
+pub fn KeyMethodKind.to_code(k: KeyMethodKind) -> u8 {
+    match k {
+        .None => 0u8,
+        .Aes128 => 1u8,
+        .SampleAes => 2u8,
+        .SampleAesCtr => 3u8,
+        .Other => 4u8,
+    }
+}
+
+/// Discriminant for `#EXT-X-PLAYLIST-TYPE`.
+@derive(Copy, Eq, Show)
+pub enum PlaylistTypeKind {
+    Event
+    Vod
+    Other
+}
+
+/// Zero-copy view of `#EXT-X-PLAYLIST-TYPE`.
+@derive(Copy, Eq, Show)
+pub struct PlaylistTypeView {
+    pub kind: PlaylistTypeKind
+    pub raw: Span
+}
+
+/// Stable discriminant code (`1=EVENT, 2=VOD, 3=Other`).
+@inline(always)
+pub fn PlaylistTypeKind.to_code(k: PlaylistTypeKind) -> u8 {
+    match k {
+        .Event => 1u8,
+        .Vod => 2u8,
+        .Other => 3u8,
+    }
+}
+
+/// Discriminant for `#EXT-X-PRELOAD-HINT` `TYPE` (LL-HLS).
+@derive(Copy, Eq, Show)
+pub enum PreloadHintKind {
+    Part
+    Map
+    Other
+}
+
+/// Zero-copy view of `#EXT-X-PRELOAD-HINT` `TYPE`.
+@derive(Copy, Eq, Show)
+pub struct PreloadHintKindView {
+    pub kind: PreloadHintKind
+    pub raw: Span
+}
+
+/// Zero-copy view of `#EXT-X-KEY` / `#EXT-X-SESSION-KEY` (RFC 8216 Section 4.3.2.4).
+@derive(Copy, Eq, Show)
+pub struct KeyView {
+    pub method: KeyMethodView
+    pub uri: Option<Span>
+    pub iv: Option<Span>
+    pub keyformat: Option<Span>
+    pub keyformatversions: Option<Span>
+    pub attrs_raw: Span
+}
+
+/// Zero-copy view of `#EXT-X-MAP` (RFC 8216 Section 4.3.2.5).
+@derive(Copy, Eq, Show)
+pub struct MapView {
+    pub uri: Span
+    pub byte_range: Option<ByteRange>
+    pub attrs_raw: Span
+}
+
+/// Zero-copy view of `#EXT-X-STREAM-INF` (with its following URI) or `#EXT-X-I-FRAME-STREAM-INF`.
+@derive(Copy, Eq, Show)
+pub struct VariantStreamView {
+    pub is_i_frame: bool
+    pub uri: Span
+    pub bandwidth: u64
+    pub average_bandwidth: Option<u64>
+    pub codecs: Option<Span>
+    pub resolution: Option<Resolution>
+    pub frame_rate: Option<f64>
+    pub hdcp_level: Option<HdcpLevelView>
+    pub audio: Option<Span>
+    pub video: Option<Span>
+    pub subtitles: Option<Span>
+    pub closed_captions: Option<ClosedCaptionsView>
+    pub pathway_id: Option<Span>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of `#EXT-X-MEDIA` (RFC 8216 Section 4.3.4.1).
+@derive(Copy, Eq, Show)
+pub struct AlternativeMediaView {
+    pub media_type: MediaTypeView
+    pub uri: Option<Span>
+    pub group_id: Span
+    pub language: Option<Span>
+    pub assoc_language: Option<Span>
+    pub name: Span
+    pub default: bool
+    pub autoselect: bool
+    pub forced: bool
+    pub instream_id: Option<InstreamIdView>
+    pub characteristics: Option<Span>
+    pub channels: Option<Span>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy value or URI field on `#EXT-X-SESSION-DATA`.
+@derive(Copy, Eq, Show)
+pub enum SessionDataFieldView {
+    Value(Span)
+    Uri(Span)
+}
+
+/// Zero-copy view of `#EXT-X-SESSION-DATA` (RFC 8216 Section 4.3.4.4).
+@derive(Copy, Eq, Show)
+pub struct SessionDataView {
+    pub data_id: Span
+    pub field: SessionDataFieldView
+    pub language: Option<Span>
+    pub format: Option<Span>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of `#EXT-X-CONTENT-STEERING` (HLS Content Steering).
+@derive(Copy, Eq, Show)
+pub struct ContentSteeringView {
+    pub server_uri: Span
+    pub pathway_id: Option<Span>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of `#EXT-X-DATERANGE` (RFC 8216 Section 4.3.2.7).
+@derive(Copy, Eq, Show)
+pub struct DateRangeView {
+    pub id: Span
+    pub class: Option<Span>
+    pub start_date: IsoDateTime
+    pub start_date_raw: Span
+    pub end_date: Option<IsoDateTime>
+    pub end_date_raw: Option<Span>
+    pub duration: Option<f64>
+    pub planned_duration: Option<f64>
+    pub scte35_cmd: Option<Span>
+    pub scte35_out: Option<Span>
+    pub scte35_in: Option<Span>
+    pub end_on_next: bool
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-SERVER-CONTROL`.
+@derive(Copy, Eq, Show)
+pub struct ServerControlView {
+    pub can_skip_until: Option<f64>
+    pub can_skip_dateranges: bool
+    pub hold_back: Option<f64>
+    pub part_hold_back: Option<f64>
+    pub can_block_reload: bool
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-PART-INF`.
+@derive(Copy, Eq, Show)
+pub struct PartInfView {
+    pub part_target: f64
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-PART`.
+@derive(Copy, Eq, Show)
+pub struct PartView {
+    pub uri: Span
+    pub duration: f64
+    pub independent: bool
+    pub byte_range: Option<ByteRange>
+    pub gap: bool
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-PRELOAD-HINT`.
+@derive(Copy, Eq, Show)
+pub struct PreloadHintView {
+    pub hint_type: PreloadHintKindView
+    pub uri: Span
+    pub byte_range_start: Option<u64>
+    pub byte_range_length: Option<u64>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-RENDITION-REPORT`.
+@derive(Copy, Eq, Show)
+pub struct RenditionReportView {
+    pub uri: Span
+    pub last_msn: Option<u64>
+    pub last_part: Option<u64>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of LL-HLS `#EXT-X-SKIP`.
+@derive(Copy, Eq, Show)
+pub struct SkipView {
+    pub skipped_segments: u64
+    pub recently_removed_dateranges: Option<Span>
+    pub attrs_raw: Span
+    pub line_no: u32
+}
+
+/// Zero-copy view of an unrecognized `#EXT-...` tag (`#EXT-<tag>[:<rest>]`).
+@derive(Copy, Eq, Show)
+pub struct UnknownTagView {
+    /// Tag name after `#EXT-` (matching `m3u8_rs::ExtTag.tag`).
+    pub tag: Span
+    /// Raw text after `:`, if `:` was present.
+    pub rest: Option<Span>
+    pub line_no: u32
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Attribute Tag Parsers
+// ---------------------------------------------------------------------------
+
+priv fn require_quoted(a: Attr, line: u32) -> Span fails { HlsError } {
+    if !a.quoted {
+        fail .InvalidAttributeQuoting { offset: a.offset, line }
+    }
+    a.value
+}
+
+priv fn require_unquoted(a: Attr, line: u32) -> Span fails { HlsError } {
+    if a.quoted {
+        fail .InvalidAttributeQuoting { offset: a.offset, line }
+    }
+    a.value
+}
+
+/// Parse `#EXT-X-START` attribute list with zero allocations.
+pub fn parse_start_attrs(src: [u8], sp: Span, line: u32) -> Start fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let time_offset: Option<f64> = .None
+    let precise: Option<bool> = .None
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "TIME-OFFSET") {
+            let vsp: Span = require_unquoted(a, line)?
+            time_offset = .Some(parse_f64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "PRECISE") {
+            let vsp: Span = require_unquoted(a, line)?
+            precise = .Some(parse_yes_no_span(src, vsp, line)?)
+        }
+    }
+    let .Some(off) = time_offset else {
+        fail .MissingAttribute { line }
+    }
+    Start { time_offset: off, precise }
+}
+
+priv fn parse_hdcp_level(src: [u8], sp: Span) -> HdcpLevelView {
+    let kind: HdcpLevelKind = if sp.eq_str(src, "TYPE-0") {
+        .Type0
+    } else if sp.eq_str(src, "TYPE-1") {
+        .Type1
+    } else if sp.eq_str(src, "NONE") {
+        .None
+    } else {
+        .Other
+    }
+    HdcpLevelView { kind, raw: sp }
+}
+
+priv fn parse_media_type(src: [u8], sp: Span) -> MediaTypeView {
+    let kind: MediaTypeKind = if sp.eq_str(src, "AUDIO") {
+        .Audio
+    } else if sp.eq_str(src, "VIDEO") {
+        .Video
+    } else if sp.eq_str(src, "SUBTITLES") {
+        .Subtitles
+    } else if sp.eq_str(src, "CLOSED-CAPTIONS") {
+        .ClosedCaptions
+    } else {
+        .Other
+    }
+    MediaTypeView { kind, raw: sp }
+}
+
+priv fn parse_instream_id(src: [u8], sp: Span, line: u32) -> InstreamIdView fails { HlsError } {
+    if sp.starts_with_str(src, "CC") {
+        let num_sp: Span = Span { start: sp.start + 2u64, end: sp.end }
+        let n: u8 = parse_u8_span(src, num_sp, line)?
+        return .CC(n)
+    }
+    if sp.starts_with_str(src, "SERVICE") {
+        let num_sp: Span = Span { start: sp.start + 7u64, end: sp.end }
+        let n: u8 = parse_u8_span(src, num_sp, line)?
+        return .Service(n)
+    }
+    .Other(sp)
+}
+
+priv fn parse_key_method(src: [u8], sp: Span) -> KeyMethodView {
+    let kind: KeyMethodKind = if sp.eq_str(src, "NONE") {
+        .None
+    } else if sp.eq_str(src, "AES-128") {
+        .Aes128
+    } else if sp.eq_str(src, "SAMPLE-AES") {
+        .SampleAes
+    } else if sp.eq_str(src, "SAMPLE-AES-CTR") {
+        .SampleAesCtr
+    } else {
+        .Other
+    }
+    KeyMethodView { kind, raw: sp }
+}
+
+priv fn parse_playlist_type_view(src: [u8], sp: Span) -> PlaylistTypeView {
+    let t: Span = trim_hws(src, sp)
+    let kind: PlaylistTypeKind = if t.eq_str(src, "VOD") {
+        .Vod
+    } else if t.eq_str(src, "EVENT") {
+        .Event
+    } else {
+        .Other
+    }
+    PlaylistTypeView { kind, raw: t }
+}
+
+/// Parse `#EXT-X-KEY` / `#EXT-X-SESSION-KEY` attribute list with zero allocations.
+pub fn parse_key_attrs(src: [u8], sp: Span, line: u32) -> KeyView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let method: Option<KeyMethodView> = .None
+    let uri: Option<Span> = .None
+    let iv: Option<Span> = .None
+    let keyformat: Option<Span> = .None
+    let keyformatversions: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "METHOD") {
+            let vsp: Span = require_unquoted(a, line)?
+            method = .Some(parse_key_method(src, vsp))
+        } else if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "IV") {
+            let vsp: Span = require_unquoted(a, line)?
+            validate_hex_span(src, vsp, line)?
+            iv = .Some(vsp)
+        } else if a.name.eq_str(src, "KEYFORMAT") {
+            keyformat = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "KEYFORMATVERSIONS") {
+            keyformatversions = .Some(require_quoted(a, line)?)
+        }
+    }
+
+    let .Some(m) = method else {
+        fail .MissingAttribute { line }
+    }
+    KeyView { method: m, uri, iv, keyformat, keyformatversions, attrs_raw: sp }
+}
+
+/// Parse `#EXT-X-MAP` attribute list with zero allocations.
+pub fn parse_map_attrs(src: [u8], sp: Span, line: u32) -> MapView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let uri: Option<Span> = .None
+    let byte_range: Option<ByteRange> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "BYTERANGE") {
+            let vsp: Span = require_quoted(a, line)?
+            byte_range = .Some(parse_byterange_span(src, vsp, line)?)
+        }
+    }
+
+    let .Some(u) = uri else {
+        fail .MissingAttribute { line }
+    }
+    MapView { uri: u, byte_range, attrs_raw: sp }
+}
+
+/// Parse `#EXT-X-STREAM-INF` or `#EXT-X-I-FRAME-STREAM-INF` attributes with zero allocations.
+pub fn parse_variant_attrs(
+    src: [u8],
+    sp: Span,
+    is_i_frame: bool,
+    line: u32,
+) -> VariantStreamView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let uri: Span = Span.empty()
+    let has_uri: bool = false
+    let bandwidth: Option<u64> = .None
+    let average_bandwidth: Option<u64> = .None
+    let codecs: Option<Span> = .None
+    let resolution: Option<Resolution> = .None
+    let frame_rate: Option<f64> = .None
+    let hdcp_level: Option<HdcpLevelView> = .None
+    let audio: Option<Span> = .None
+    let video: Option<Span> = .None
+    let subtitles: Option<Span> = .None
+    let closed_captions: Option<ClosedCaptionsView> = .None
+    let pathway_id: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "BANDWIDTH") {
+            let vsp: Span = require_unquoted(a, line)?
+            bandwidth = .Some(parse_u64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "AVERAGE-BANDWIDTH") {
+            let vsp: Span = require_unquoted(a, line)?
+            average_bandwidth = .Some(parse_u64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "CODECS") {
+            codecs = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "RESOLUTION") {
+            let vsp: Span = require_unquoted(a, line)?
+            resolution = .Some(parse_resolution_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "FRAME-RATE") {
+            let vsp: Span = require_unquoted(a, line)?
+            frame_rate = .Some(parse_f64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "HDCP-LEVEL") {
+            let vsp: Span = require_unquoted(a, line)?
+            hdcp_level = .Some(parse_hdcp_level(src, vsp))
+        } else if a.name.eq_str(src, "AUDIO") {
+            audio = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "VIDEO") {
+            video = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "SUBTITLES") {
+            subtitles = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "CLOSED-CAPTIONS") {
+            if a.quoted {
+                closed_captions = .Some(.GroupId(a.value))
+            } else if a.value.eq_str(src, "NONE") {
+                closed_captions = .Some(.None)
+            } else {
+                closed_captions = .Some(.Other(a.value))
+            }
+        } else if a.name.eq_str(src, "PATHWAY-ID") {
+            pathway_id = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "URI") {
+            uri = require_quoted(a, line)?
+            has_uri = true
+        }
+    }
+
+    let .Some(bw) = bandwidth else {
+        fail .MissingAttribute { line }
+    }
+    if is_i_frame && !has_uri {
+        fail .MissingAttribute { line }
+    }
+    VariantStreamView {
+        is_i_frame,
+        uri,
+        bandwidth: bw,
+        average_bandwidth,
+        codecs,
+        resolution,
+        frame_rate,
+        hdcp_level,
+        audio,
+        video,
+        subtitles,
+        closed_captions,
+        pathway_id,
+        attrs_raw: sp,
+        line_no: line,
+    }
+}
+
+/// Parse `#EXT-X-MEDIA` attribute list with full RFC 8216 Section 4.3.4.1 validation.
+pub fn parse_media_attrs(src: [u8], sp: Span, line: u32) -> AlternativeMediaView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let media_type: Option<MediaTypeView> = .None
+    let uri: Option<Span> = .None
+    let group_id: Option<Span> = .None
+    let language: Option<Span> = .None
+    let assoc_language: Option<Span> = .None
+    let name: Option<Span> = .None
+    let default_flag: bool = false
+    let autoselect: bool = false
+    let forced: bool = false
+    let has_forced: bool = false
+    let instream_id: Option<InstreamIdView> = .None
+    let characteristics: Option<Span> = .None
+    let channels: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "TYPE") {
+            let vsp: Span = require_unquoted(a, line)?
+            media_type = .Some(parse_media_type(src, vsp))
+        } else if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "GROUP-ID") {
+            group_id = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "LANGUAGE") {
+            language = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "ASSOC-LANGUAGE") {
+            assoc_language = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "NAME") {
+            name = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "DEFAULT") {
+            let vsp: Span = require_unquoted(a, line)?
+            default_flag = parse_yes_no_span(src, vsp, line)?
+        } else if a.name.eq_str(src, "AUTOSELECT") {
+            let vsp: Span = require_unquoted(a, line)?
+            autoselect = parse_yes_no_span(src, vsp, line)?
+        } else if a.name.eq_str(src, "FORCED") {
+            let vsp: Span = require_unquoted(a, line)?
+            forced = parse_yes_no_span(src, vsp, line)?
+            has_forced = true
+        } else if a.name.eq_str(src, "INSTREAM-ID") {
+            let vsp: Span = require_quoted(a, line)?
+            instream_id = .Some(parse_instream_id(src, vsp, line)?)
+        } else if a.name.eq_str(src, "CHARACTERISTICS") {
+            characteristics = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "CHANNELS") {
+            channels = .Some(require_quoted(a, line)?)
+        }
+    }
+
+    let .Some(mt) = media_type else { fail .MissingAttribute { line } }
+    let .Some(gid) = group_id else { fail .MissingAttribute { line } }
+    let .Some(nm) = name else { fail .MissingAttribute { line } }
+
+    if mt.kind == .ClosedCaptions && uri is .Some(_) {
+        fail .InvalidMediaTag { line }
+    }
+    if mt.kind != .Subtitles && has_forced {
+        fail .InvalidMediaTag { line }
+    }
+    if mt.kind != .ClosedCaptions && instream_id is .Some(_) {
+        fail .InvalidMediaTag { line }
+    }
+    if mt.kind == .ClosedCaptions && instream_id is .None {
+        fail .InvalidMediaTag { line }
+    }
+
+    AlternativeMediaView {
+        media_type: mt,
+        uri,
+        group_id: gid,
+        language,
+        assoc_language,
+        name: nm,
+        default: default_flag,
+        autoselect,
+        forced,
+        instream_id,
+        characteristics,
+        channels,
+        attrs_raw: sp,
+        line_no: line,
+    }
+}
+
+/// Parse `#EXT-X-SESSION-DATA` attribute list with RFC 8216 Section 4.3.4.4 validation.
+pub fn parse_session_data_attrs(src: [u8], sp: Span, line: u32) -> SessionDataView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let data_id: Option<Span> = .None
+    let value: Option<Span> = .None
+    let uri: Option<Span> = .None
+    let language: Option<Span> = .None
+    let format: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "DATA-ID") {
+            data_id = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "VALUE") {
+            value = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "LANGUAGE") {
+            language = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "FORMAT") {
+            format = .Some(require_unquoted(a, line)?)
+        }
+    }
+
+    let .Some(did) = data_id else { fail .MissingAttribute { line } }
+    let field: SessionDataFieldView = match value {
+        .Some(v) => match uri {
+            .Some(_) => fail .InvalidSessionData { line },
+            .None => .Value(v),
+        },
+        .None => match uri {
+            .Some(u) => .Uri(u),
+            .None => fail .InvalidSessionData { line },
+        },
+    }
+    SessionDataView { data_id: did, field, language, format, attrs_raw: sp, line_no: line }
+}
+
+/// Parse `#EXT-X-CONTENT-STEERING` attribute list.
+pub fn parse_content_steering_attrs(src: [u8], sp: Span, line: u32) -> ContentSteeringView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let server_uri: Option<Span> = .None
+    let pathway_id: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "SERVER-URI") {
+            server_uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "PATHWAY-ID") {
+            pathway_id = .Some(require_quoted(a, line)?)
+        }
+    }
+
+    let .Some(suri) = server_uri else { fail .MissingAttribute { line } }
+    ContentSteeringView { server_uri: suri, pathway_id, attrs_raw: sp, line_no: line }
+}
+
+/// Parse `#EXT-X-DATERANGE` attribute list with zero allocations.
+pub fn parse_daterange_attrs(src: [u8], sp: Span, line: u32) -> DateRangeView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let id: Option<Span> = .None
+    let class: Option<Span> = .None
+    let start_date: Option<IsoDateTime> = .None
+    let start_date_raw: Span = Span.empty()
+    let end_date: Option<IsoDateTime> = .None
+    let end_date_raw: Option<Span> = .None
+    let duration: Option<f64> = .None
+    let planned_duration: Option<f64> = .None
+    let scte35_cmd: Option<Span> = .None
+    let scte35_out: Option<Span> = .None
+    let scte35_in: Option<Span> = .None
+    let end_on_next: bool = false
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "ID") {
+            id = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "CLASS") {
+            class = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "START-DATE") {
+            let vsp: Span = require_quoted(a, line)?
+            start_date = .Some(parse_iso8601_span(src, vsp, line)?)
+            start_date_raw = vsp
+        } else if a.name.eq_str(src, "END-DATE") {
+            let vsp: Span = require_quoted(a, line)?
+            end_date = .Some(parse_iso8601_span(src, vsp, line)?)
+            end_date_raw = .Some(vsp)
+        } else if a.name.eq_str(src, "DURATION") {
+            let vsp: Span = require_unquoted(a, line)?
+            let d: f64 = parse_f64_span(src, vsp, line)?
+            if d < 0.0 {
+                fail .InvalidAttributeValue { offset: vsp.start, line }
+            }
+            duration = .Some(d)
+        } else if a.name.eq_str(src, "PLANNED-DURATION") {
+            let vsp: Span = require_unquoted(a, line)?
+            let d: f64 = parse_f64_span(src, vsp, line)?
+            if d < 0.0 {
+                fail .InvalidAttributeValue { offset: vsp.start, line }
+            }
+            planned_duration = .Some(d)
+        } else if a.name.eq_str(src, "SCTE35-CMD") {
+            let vsp: Span = require_unquoted(a, line)?
+            validate_hex_span(src, vsp, line)?
+            scte35_cmd = .Some(vsp)
+        } else if a.name.eq_str(src, "SCTE35-OUT") {
+            let vsp: Span = require_unquoted(a, line)?
+            validate_hex_span(src, vsp, line)?
+            scte35_out = .Some(vsp)
+        } else if a.name.eq_str(src, "SCTE35-IN") {
+            let vsp: Span = require_unquoted(a, line)?
+            validate_hex_span(src, vsp, line)?
+            scte35_in = .Some(vsp)
+        } else if a.name.eq_str(src, "END-ON-NEXT") {
+            let vsp: Span = require_unquoted(a, line)?
+            end_on_next = parse_yes_no_span(src, vsp, line)?
+        }
+    }
+
+    let .Some(id_sp) = id else { fail .MissingAttribute { line } }
+    let .Some(sd) = start_date else { fail .MissingAttribute { line } }
+
+    DateRangeView {
+        id: id_sp,
+        class,
+        start_date: sd,
+        start_date_raw,
+        end_date,
+        end_date_raw,
+        duration,
+        planned_duration,
+        scte35_cmd,
+        scte35_out,
+        scte35_in,
+        end_on_next,
+        attrs_raw: sp,
+        line_no: line,
+    }
+}
+
+/// Parse LL-HLS `#EXT-X-SERVER-CONTROL` attribute list.
+pub fn parse_server_control_attrs(src: [u8], sp: Span, line: u32) -> ServerControlView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let can_skip_until: Option<f64> = .None
+    let can_skip_dateranges: bool = false
+    let hold_back: Option<f64> = .None
+    let part_hold_back: Option<f64> = .None
+    let can_block_reload: bool = false
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "CAN-SKIP-UNTIL") {
+            let vsp: Span = require_unquoted(a, line)?
+            can_skip_until = .Some(parse_f64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "CAN-SKIP-DATERANGES") {
+            let vsp: Span = require_unquoted(a, line)?
+            can_skip_dateranges = parse_yes_no_span(src, vsp, line)?
+        } else if a.name.eq_str(src, "HOLD-BACK") {
+            let vsp: Span = require_unquoted(a, line)?
+            hold_back = .Some(parse_f64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "PART-HOLD-BACK") {
+            let vsp: Span = require_unquoted(a, line)?
+            part_hold_back = .Some(parse_f64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "CAN-BLOCK-RELOAD") {
+            let vsp: Span = require_unquoted(a, line)?
+            can_block_reload = parse_yes_no_span(src, vsp, line)?
+        }
+    }
+    ServerControlView {
+        can_skip_until,
+        can_skip_dateranges,
+        hold_back,
+        part_hold_back,
+        can_block_reload,
+    }
+}
+
+/// Parse LL-HLS `#EXT-X-PART-INF` attribute list.
+pub fn parse_part_inf_attrs(src: [u8], sp: Span, line: u32) -> PartInfView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let part_target: Option<f64> = .None
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "PART-TARGET") {
+            let vsp: Span = require_unquoted(a, line)?
+            let v: f64 = parse_f64_span(src, vsp, line)?
+            if v <= 0.0 {
+                fail .InvalidAttributeValue { offset: vsp.start, line }
+            }
+            part_target = .Some(v)
+        }
+    }
+    let .Some(pt) = part_target else { fail .MissingAttribute { line } }
+    PartInfView { part_target: pt }
+}
+
+/// Parse LL-HLS `#EXT-X-PART` attribute list.
+pub fn parse_part_attrs(src: [u8], sp: Span, line: u32) -> PartView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let uri: Option<Span> = .None
+    let duration: Option<f64> = .None
+    let independent: bool = false
+    let byte_range: Option<ByteRange> = .None
+    let gap: bool = false
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "DURATION") {
+            let vsp: Span = require_unquoted(a, line)?
+            let d: f64 = parse_f64_span(src, vsp, line)?
+            if d < 0.0 {
+                fail .InvalidAttributeValue { offset: vsp.start, line }
+            }
+            duration = .Some(d)
+        } else if a.name.eq_str(src, "INDEPENDENT") {
+            let vsp: Span = require_unquoted(a, line)?
+            independent = parse_yes_no_span(src, vsp, line)?
+        } else if a.name.eq_str(src, "BYTERANGE") {
+            let vsp: Span = require_quoted(a, line)?
+            byte_range = .Some(parse_byterange_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "GAP") {
+            let vsp: Span = require_unquoted(a, line)?
+            gap = parse_yes_no_span(src, vsp, line)?
+        }
+    }
+
+    let .Some(u) = uri else { fail .MissingAttribute { line } }
+    let .Some(d) = duration else { fail .MissingAttribute { line } }
+    PartView { uri: u, duration: d, independent, byte_range, gap, attrs_raw: sp, line_no: line }
+}
+
+/// Parse LL-HLS `#EXT-X-PRELOAD-HINT` attribute list.
+pub fn parse_preload_hint_attrs(src: [u8], sp: Span, line: u32) -> PreloadHintView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let hint_type: Option<PreloadHintKindView> = .None
+    let uri: Option<Span> = .None
+    let byte_range_start: Option<u64> = .None
+    let byte_range_length: Option<u64> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "TYPE") {
+            let vsp: Span = require_unquoted(a, line)?
+            let kind: PreloadHintKind = if vsp.eq_str(src, "PART") {
+                .Part
+            } else if vsp.eq_str(src, "MAP") {
+                .Map
+            } else {
+                .Other
+            }
+            hint_type = .Some(PreloadHintKindView { kind, raw: vsp })
+        } else if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "BYTERANGE-START") {
+            let vsp: Span = require_unquoted(a, line)?
+            byte_range_start = .Some(parse_u64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "BYTERANGE-LENGTH") {
+            let vsp: Span = require_unquoted(a, line)?
+            byte_range_length = .Some(parse_u64_span(src, vsp, line)?)
+        }
+    }
+
+    let .Some(ht) = hint_type else { fail .MissingAttribute { line } }
+    let .Some(u) = uri else { fail .MissingAttribute { line } }
+    PreloadHintView {
+        hint_type: ht,
+        uri: u,
+        byte_range_start,
+        byte_range_length,
+        attrs_raw: sp,
+        line_no: line,
+    }
+}
+
+/// Parse LL-HLS `#EXT-X-RENDITION-REPORT` attribute list.
+pub fn parse_rendition_report_attrs(src: [u8], sp: Span, line: u32) -> RenditionReportView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let uri: Option<Span> = .None
+    let last_msn: Option<u64> = .None
+    let last_part: Option<u64> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "URI") {
+            uri = .Some(require_quoted(a, line)?)
+        } else if a.name.eq_str(src, "LAST-MSN") {
+            let vsp: Span = require_unquoted(a, line)?
+            last_msn = .Some(parse_u64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "LAST-PART") {
+            let vsp: Span = require_unquoted(a, line)?
+            last_part = .Some(parse_u64_span(src, vsp, line)?)
+        }
+    }
+
+    let .Some(u) = uri else { fail .MissingAttribute { line } }
+    RenditionReportView { uri: u, last_msn, last_part, attrs_raw: sp, line_no: line }
+}
+
+/// Parse LL-HLS `#EXT-X-SKIP` attribute list.
+pub fn parse_skip_attrs(src: [u8], sp: Span, line: u32) -> SkipView fails { HlsError } {
+    let it: AttrListIter = AttrListIter.new(src, sp, line)
+    let skipped_segments: Option<u64> = .None
+    let recently_removed_dateranges: Option<Span> = .None
+
+    loop {
+        let .Some(a) = it.next()? else { break }
+        if a.name.eq_str(src, "SKIPPED-SEGMENTS") {
+            let vsp: Span = require_unquoted(a, line)?
+            skipped_segments = .Some(parse_u64_span(src, vsp, line)?)
+        } else if a.name.eq_str(src, "RECENTLY-REMOVED-DATERANGES") {
+            recently_removed_dateranges = .Some(require_quoted(a, line)?)
+        }
+    }
+
+    let .Some(ss) = skipped_segments else { fail .MissingAttribute { line } }
+    SkipView { skipped_segments: ss, recently_removed_dateranges, attrs_raw: sp, line_no: line }
+}
+
+/// Parse `#EXTINF:<duration>,[<title>]` value span with zero allocations.
+@derive(Copy, Eq, Show)
+pub struct ExtInfView {
+    pub duration: f64
+    pub duration_f32: f32
+    pub title: Option<Span>
+}
+
+/// Parse the payload after `#EXTINF:` into `ExtInfView` (`duration`, `duration_f32`, optional `title`).
+pub fn parse_extinf_value(src: [u8], sp: Span, line: u32) -> ExtInfView fails { HlsError } {
+    let s: u64 = sp.start
+    let e: u64 = sp.end
+    while s < e && is_space_or_tab(src[s]) {
+        s += 1u64
+    }
+    if s >= e {
+        fail .InvalidExtInf { offset: sp.start, line }
+    }
+    let comma: u64 = std.bytes.find_byte(src, s, e, 44u8)
+    let dur_sp: Span = Span { start: s, end: comma }
+    let dur64: f64 = parse_f64_span(src, dur_sp, line) catch {
+        HlsError.InvalidNumber { offset, line: err_line } => fail .InvalidExtInf { offset, line: err_line },
+        _ => fail .InvalidExtInf { offset: dur_sp.start, line },
+    }
+    if dur64 < 0.0 || !dur64.is_finite() {
+        fail .InvalidExtInf { offset: dur_sp.start, line }
+    }
+    let dur32: f32 = dur64.to_f32()
+    if !dur32.is_finite() {
+        fail .InvalidExtInf { offset: dur_sp.start, line }
+    }
+    let title: Option<Span> = if comma + 1u64 < e {
+        .Some(Span { start: comma + 1u64, end: e })
+    } else {
+        .None
+    }
+    ExtInfView { duration: dur64, duration_f32: dur32, title }
+}
+
+priv fn make_unknown_tag(ln: M3u8Line) -> UnknownTagView {
+    // Strip leading "#EXT-" (5 bytes) when present so `tag` matches `m3u8_rs::ExtTag.tag`.
+    let tag_start: u64 = if ln.name.len() >= 5u64 { ln.name.start + 5u64 } else { ln.name.start }
+    UnknownTagView {
+        tag: Span { start: tag_start, end: ln.name.end },
+        rest: ln.value,
+        line_no: ln.line_no,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Master Playlist Streaming Iterator (`MasterStreamIter`)
+// ---------------------------------------------------------------------------
+
+/// Playlist-level metadata accumulated while streaming a Master Playlist.
+@derive(Copy, Eq, Show)
+pub struct MasterHeader {
+    pub version: Option<u32>
+    pub independent_segments: bool
+    pub start: Option<Start>
+    pub content_steering: Option<ContentSteeringView>
+}
+
+/// Event yielded by `MasterStreamIter.next()`.
+@derive(Copy, Eq, Show)
+pub enum MasterEvent {
+    Version(u32)
+    IndependentSegments
+    Start(Start)
+    Variant(VariantStreamView)
+    Media(AlternativeMediaView)
+    SessionData(SessionDataView)
+    SessionKey(KeyView)
+    ContentSteering(ContentSteeringView)
+    Unknown(UnknownTagView)
+}
+
+/// Zero-allocation streaming iterator over an RFC 8216 Master / Multivariant Playlist.
+pub struct MasterStreamIter {
+    priv src: [u8]
+    priv pos: u64
+    priv line_no: u32
+    priv header: MasterHeader
+}
+
+/// Validate `#EXTM3U` and initialize a zero-allocation `MasterStreamIter`.
+pub fn MasterStreamIter.parse(src: [u8]) -> MasterStreamIter from { src } fails { HlsError } {
+    let pos: u64 = skip_bom(src)
+    let line_no: u32 = 0u32
+    let .Some(first) = scan_next_line(src, mut pos, mut line_no) else {
+        fail .MissingExtM3u
+    }
+    if first.kind != .Tag || !first.name.eq_str(src, "#EXTM3U") || first.value is .Some(_) {
+        fail .MissingExtM3u
+    }
+    MasterStreamIter {
+        src,
+        pos,
+        line_no,
+        header: MasterHeader {
+            version: .None,
+            independent_segments: false,
+            start: .None,
+            content_steering: .None,
+        },
+    }
+}
+
+/// Return the accumulated `MasterHeader` metadata observed so far.
+@inline(always)
+pub fn MasterStreamIter.header(it: MasterStreamIter) -> MasterHeader {
+    it.header
+}
+
+/// Yield the next `MasterEvent` with zero heap allocations, or `.None` at EOF.
+pub fn MasterStreamIter.next(mut it: MasterStreamIter) -> Option<MasterEvent> fails { HlsError } {
+    let src: [u8] = it.src
+    let pos: u64 = it.pos
+    let line_no: u32 = it.line_no
+    loop {
+        let .Some(ln) = scan_next_line(src, mut pos, mut line_no) else {
+            it.pos = pos
+            it.line_no = line_no
+            return .None
+        }
+        if ln.kind == .Empty || ln.kind == .Comment {
+            continue
+        }
+        if ln.kind == .Uri {
+            // Orphan URI without preceding #EXT-X-STREAM-INF: skip cleanly (matches m3u8-rs).
+            continue
+        }
+
+        let nm: Span = ln.name
+        if nm.eq_str(src, "#EXT-X-VERSION") {
+            let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+            let ver: u32 = parse_u32_span(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            it.header.version = .Some(ver)
+            return .Some(.Version(ver))
+        }
+        if nm.eq_str(src, "#EXT-X-INDEPENDENT-SEGMENTS") {
+            it.pos = pos
+            it.line_no = line_no
+            it.header.independent_segments = true
+            return .Some(.IndependentSegments)
+        }
+        if nm.eq_str(src, "#EXT-X-START") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let st: Start = parse_start_attrs(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            it.header.start = .Some(st)
+            return .Some(.Start(st))
+        }
+        if nm.eq_str(src, "#EXT-X-STREAM-INF") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let v: VariantStreamView = parse_variant_attrs(src, vsp, false, ln.line_no)?
+            // Consume following URI line (skipping blank lines and comments).
+            let found_uri: bool = false
+            loop {
+                let .Some(next_ln) = scan_next_line(src, mut pos, mut line_no) else { break }
+                if next_ln.kind == .Empty || next_ln.kind == .Comment {
+                    continue
+                }
+                if next_ln.kind == .Uri {
+                    v.uri = next_ln.name
+                    found_uri = true
+                    break
+                }
+                fail .MissingVariantUri { line: ln.line_no }
+            }
+            if !found_uri {
+                fail .MissingVariantUri { line: ln.line_no }
+            }
+            it.pos = pos
+            it.line_no = line_no
+            return .Some(.Variant(v))
+        }
+        if nm.eq_str(src, "#EXT-X-I-FRAME-STREAM-INF") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let v: VariantStreamView = parse_variant_attrs(src, vsp, true, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            return .Some(.Variant(v))
+        }
+        if nm.eq_str(src, "#EXT-X-MEDIA") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let m: AlternativeMediaView = parse_media_attrs(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            return .Some(.Media(m))
+        }
+        if nm.eq_str(src, "#EXT-X-SESSION-DATA") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let sd: SessionDataView = parse_session_data_attrs(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            return .Some(.SessionData(sd))
+        }
+        if nm.eq_str(src, "#EXT-X-SESSION-KEY") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let sk: KeyView = parse_key_attrs(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            return .Some(.SessionKey(sk))
+        }
+        if nm.eq_str(src, "#EXT-X-CONTENT-STEERING") {
+            let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+            let cs: ContentSteeringView = parse_content_steering_attrs(src, vsp, ln.line_no)?
+            it.pos = pos
+            it.line_no = line_no
+            it.header.content_steering = .Some(cs)
+            return .Some(.ContentSteering(cs))
+        }
+        if nm.eq_str(src, "#EXTM3U") {
+            continue
+        }
+        it.pos = pos
+        it.line_no = line_no
+        return .Some(.Unknown(make_unknown_tag(ln)))
+    }
+}
+
+/// Convenience helper: advance `MasterStreamIter` until the next `VariantStreamView` (or `.None`).
+pub fn MasterStreamIter.next_variant(mut it: MasterStreamIter) -> Option<VariantStreamView> fails { HlsError } {
+    loop {
+        let .Some(ev) = it.next()? else { return .None }
+        if ev is .Variant(v) {
+            return .Some(v)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Alloc Media Playlist Streaming Iterator (`SegmentIter`)
+// ---------------------------------------------------------------------------
+
+/// Playlist-level metadata accumulated while streaming a Media Playlist (RFC 8216 + LL-HLS).
+@derive(Copy, Eq, Show)
+pub struct MediaHeader {
+    pub version: Option<u32>
+    pub target_duration: u64
+    pub has_target_duration: bool
+    pub media_sequence: u64
+    pub discontinuity_sequence: u64
+    pub end_list: bool
+    pub playlist_type: Option<PlaylistTypeView>
+    pub i_frames_only: bool
+    pub independent_segments: bool
+    pub start: Option<Start>
+    pub server_control: Option<ServerControlView>
+    pub part_inf: Option<PartInfView>
+    pub skip: Option<SkipView>
+}
+
+/// Zero-copy view of a single Media Segment yielded by `SegmentIter`.
+@derive(Copy, Eq, Show)
+pub struct SegmentView {
+    /// Computed Media Sequence Number (RFC 8216 Section 4.3.3.2 + LL-HLS `#EXT-X-SKIP`).
+    pub media_sequence: u64
+    /// Computed Discontinuity Sequence Number for this segment.
+    pub discontinuity_sequence: u64
+    /// Media Segment URI span.
+    pub uri: Span
+    /// `#EXTINF` duration as IEEE-754 `f64`.
+    pub duration: f64
+    /// `#EXTINF` duration as IEEE-754 `f32` (matches `m3u8-rs` `MediaSegment.duration`).
+    pub duration_f32: f32
+    /// Optional `#EXTINF` title span.
+    pub title: Option<Span>
+    /// Optional `#EXT-X-BYTERANGE` sub-range applying to this segment.
+    pub byte_range: Option<ByteRange>
+    /// True if `#EXT-X-DISCONTINUITY` preceded this segment.
+    pub discontinuity: bool
+    /// True if `#EXT-X-GAP` preceded this segment.
+    pub gap: bool
+    /// Optional `#EXT-X-BITRATE` (kbps) declared before this segment.
+    pub bitrate: Option<u64>
+    /// `#EXT-X-KEY` declared directly before this segment (`None` if unchanged from previous;
+    /// query `SegmentIter.active_key()` for the RFC 8216 inherited encryption key).
+    pub key: Option<KeyView>
+    /// `#EXT-X-MAP` declared directly before this segment (`None` if unchanged from previous;
+    /// query `SegmentIter.active_map()` for the RFC 8216 inherited initialization section).
+    pub map: Option<MapView>
+    /// Optional `#EXT-X-PROGRAM-DATE-TIME` parsed date-time.
+    pub program_date_time: Option<IsoDateTime>
+    /// Optional raw `#EXT-X-PROGRAM-DATE-TIME` span.
+    pub program_date_time_raw: Option<Span>
+    /// Optional `#EXT-X-DATERANGE` attached to this segment.
+    pub daterange: Option<DateRangeView>
+    /// 1-based line number of the segment URI line.
+    pub line_no: u32
+}
+
+/// Full zero-allocation Media Playlist event stream (segments + LL-HLS events + unknown tags).
+@derive(Copy, Eq, Show)
+pub enum MediaEvent {
+    Segment(SegmentView)
+    Part(PartView)
+    PreloadHint(PreloadHintView)
+    RenditionReport(RenditionReportView)
+    Skip(SkipView)
+    ServerControl(ServerControlView)
+    PartInf(PartInfView)
+    DateRange(DateRangeView)
+    EndList
+    Unknown(UnknownTagView)
+}
+
+/// Zero-allocation streaming iterator over an RFC 8216 + LL-HLS Media Playlist.
+pub struct SegmentIter {
+    priv src: [u8]
+    priv pos: u64
+    priv line_no: u32
+    priv header: MediaHeader
+    // RFC 8216 stateful inheritance across segments
+    priv cur_active_key: Option<KeyView>
+    priv cur_active_map: Option<MapView>
+    priv cur_active_bitrate: Option<u64>
+    priv next_msn: u64
+    priv cur_disc_seq: u64
+    priv seen_any_segment: bool
+    // Per-segment pending fields
+    priv pend_duration: f64
+    priv pend_duration_f32: f32
+    priv pend_title: Option<Span>
+    priv pend_byte_range: Option<ByteRange>
+    priv pend_discontinuity: bool
+    priv pend_gap: bool
+    priv pend_bitrate: Option<u64>
+    priv pend_key: Option<KeyView>
+    priv pend_map: Option<MapView>
+    priv pend_pdt: Option<IsoDateTime>
+    priv pend_pdt_raw: Option<Span>
+    priv pend_daterange: Option<DateRangeView>
+    priv trailing_dr_flushed: bool
+}
+
+/// Validate `#EXTM3U` and initialize a zero-allocation `SegmentIter`.
+pub fn SegmentIter.parse(src: [u8]) -> SegmentIter from { src } fails { HlsError } {
+    let pos: u64 = skip_bom(src)
+    let line_no: u32 = 0u32
+    let .Some(first) = scan_next_line(src, mut pos, mut line_no) else {
+        fail .MissingExtM3u
+    }
+    if first.kind != .Tag || !first.name.eq_str(src, "#EXTM3U") || first.value is .Some(_) {
+        fail .MissingExtM3u
+    }
+    SegmentIter {
+        src,
+        pos,
+        line_no,
+        header: MediaHeader {
+            version: .None,
+            target_duration: 0u64,
+            has_target_duration: false,
+            media_sequence: 0u64,
+            discontinuity_sequence: 0u64,
+            end_list: false,
+            playlist_type: .None,
+            i_frames_only: false,
+            independent_segments: false,
+            start: .None,
+            server_control: .None,
+            part_inf: .None,
+            skip: .None,
+        },
+        cur_active_key: .None,
+        cur_active_map: .None,
+        cur_active_bitrate: .None,
+        next_msn: 0u64,
+        cur_disc_seq: 0u64,
+        seen_any_segment: false,
+        pend_duration: 0.0,
+        pend_duration_f32: 0.0f32,
+        pend_title: .None,
+        pend_byte_range: .None,
+        pend_discontinuity: false,
+        pend_gap: false,
+        pend_bitrate: .None,
+        pend_key: .None,
+        pend_map: .None,
+        pend_pdt: .None,
+        pend_pdt_raw: .None,
+        pend_daterange: .None,
+        trailing_dr_flushed: false,
+    }
+}
+
+/// Return the accumulated `MediaHeader` metadata observed so far (complete once iterator returns `.None`).
+@inline(always)
+pub fn SegmentIter.header(it: SegmentIter) -> MediaHeader {
+    it.header
+}
+
+/// Return the RFC 8216 active `#EXT-X-KEY` currently in effect (persists across segments until changed or `METHOD=NONE`).
+@inline(always)
+pub fn SegmentIter.active_key(it: SegmentIter) -> Option<KeyView> {
+    it.cur_active_key
+}
+
+/// Return the RFC 8216 active `#EXT-X-MAP` currently in effect (persists across segments until changed).
+@inline(always)
+pub fn SegmentIter.active_map(it: SegmentIter) -> Option<MapView> {
+    it.cur_active_map
+}
+
+/// Return the active `#EXT-X-BITRATE` (kbps) currently in effect.
+@inline(always)
+pub fn SegmentIter.active_bitrate(it: SegmentIter) -> Option<u64> {
+    it.cur_active_bitrate
+}
+
+/// True if at least one `SegmentView` has already been yielded (useful for distinguishing
+/// playlist-level vs segment-level unknown tags).
+@inline(always)
+pub fn SegmentIter.has_seen_segment(it: SegmentIter) -> bool {
+    it.seen_any_segment
+}
+
+/// Yield the next `MediaEvent` (segment, LL-HLS event, endlist, or unknown tag) with 0 heap allocations.
+pub fn SegmentIter.next_event(mut it: SegmentIter) -> Option<MediaEvent> fails { HlsError } {
+    let src: [u8] = it.src
+    let pos: u64 = it.pos
+    let line_no: u32 = it.line_no
+    loop {
+        let .Some(ln) = scan_next_line(src, mut pos, mut line_no) else {
+            it.pos = pos
+            it.line_no = line_no
+            if !it.trailing_dr_flushed {
+                if it.pend_daterange is .Some(dr) {
+                    it.pend_daterange = .None
+                    it.trailing_dr_flushed = true
+                    return .Some(.DateRange(dr))
+                }
+            }
+            return .None
+        }
+        if ln.kind == .Empty || ln.kind == .Comment {
+            continue
+        }
+
+        if ln.kind == .Uri {
+            let seg_disc_seq: u64 = it.cur_disc_seq
+            if it.pend_discontinuity {
+                it.cur_disc_seq += 1u64
+            }
+            let seg: SegmentView = SegmentView {
+                media_sequence: it.next_msn,
+                discontinuity_sequence: if it.pend_discontinuity { it.cur_disc_seq } else { seg_disc_seq },
+                uri: ln.name,
+                duration: it.pend_duration,
+                duration_f32: it.pend_duration_f32,
+                title: it.pend_title,
+                byte_range: it.pend_byte_range,
+                discontinuity: it.pend_discontinuity,
+                gap: it.pend_gap,
+                bitrate: it.pend_bitrate,
+                key: it.pend_key,
+                map: it.pend_map,
+                program_date_time: it.pend_pdt,
+                program_date_time_raw: it.pend_pdt_raw,
+                daterange: it.pend_daterange,
+                line_no: ln.line_no,
+            }
+            it.pos = pos
+            it.line_no = line_no
+            it.next_msn += 1u64
+            it.seen_any_segment = true
+            it.pend_duration = 0.0
+            it.pend_duration_f32 = 0.0f32
+            it.pend_title = .None
+            it.pend_byte_range = .None
+            it.pend_discontinuity = false
+            it.pend_gap = false
+            it.pend_bitrate = .None
+            it.pend_key = .None
+            it.pend_map = .None
+            it.pend_pdt = .None
+            it.pend_pdt_raw = .None
+            it.pend_daterange = .None
+            return .Some(.Segment(seg))
+        }
+
+        let nm: Span = ln.name
+        let nlen: u64 = nm.len()
+        if nlen == 7u64 {
+            if nm.eq_str(src, "#EXTINF") {
+                let .Some(vsp) = ln.value else { fail .InvalidExtInf { offset: nm.end, line: ln.line_no } }
+                let ei: ExtInfView = parse_extinf_value(src, vsp, ln.line_no)?
+                it.pend_duration = ei.duration
+                it.pend_duration_f32 = ei.duration_f32
+                it.pend_title = ei.title
+                continue
+            }
+            if nm.eq_str(src, "#EXTM3U") {
+                continue
+            }
+        } else if nlen == 16u64 {
+            if nm.eq_str(src, "#EXT-X-BYTERANGE") {
+                let .Some(vsp) = ln.value else { fail .InvalidByteRange { offset: nm.end, line: ln.line_no } }
+                it.pend_byte_range = .Some(parse_byterange_span(src, vsp, ln.line_no)?)
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-DATERANGE") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let dr: DateRangeView = parse_daterange_attrs(src, vsp, ln.line_no)?
+                if it.pend_daterange is .Some(prev) {
+                    it.pos = pos
+                    it.line_no = line_no
+                    it.pend_daterange = .Some(dr)
+                    return .Some(.DateRange(prev))
+                }
+                it.pend_daterange = .Some(dr)
+                continue
+            }
+        } else if nlen == 24u64 {
+            if nm.eq_str(src, "#EXT-X-PROGRAM-DATE-TIME") {
+                let .Some(vsp) = ln.value else { fail .InvalidDateTime { offset: nm.end, line: ln.line_no } }
+                let dt: IsoDateTime = parse_iso8601_span(src, vsp, ln.line_no)?
+                it.pend_pdt = .Some(dt)
+                it.pend_pdt_raw = .Some(trim_hws(src, vsp))
+                continue
+            }
+        } else if nlen == 10u64 {
+            if nm.eq_str(src, "#EXT-X-KEY") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let kv: KeyView = parse_key_attrs(src, vsp, ln.line_no)?
+                it.pend_key = .Some(kv)
+                if kv.method.kind == .None {
+                    it.cur_active_key = .None
+                } else {
+                    it.cur_active_key = .Some(kv)
+                }
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-MAP") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let mv: MapView = parse_map_attrs(src, vsp, ln.line_no)?
+                it.pend_map = .Some(mv)
+                it.cur_active_map = .Some(mv)
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-GAP") {
+                it.pend_gap = true
+                continue
+            }
+        } else if nlen == 20u64 {
+            if nm.eq_str(src, "#EXT-X-DISCONTINUITY") {
+                it.pend_discontinuity = true
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-PLAYLIST-TYPE") {
+                let .Some(vsp) = ln.value else { fail .InvalidAttributeValue { offset: nm.end, line: ln.line_no } }
+                it.header.playlist_type = .Some(parse_playlist_type_view(src, vsp))
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-I-FRAMES-ONLY") {
+                it.header.i_frames_only = true
+                continue
+            }
+        } else if nlen == 14u64 {
+            if nm.eq_str(src, "#EXT-X-ENDLIST") {
+                it.pos = pos
+                it.line_no = line_no
+                it.header.end_list = true
+                return .Some(.EndList)
+            }
+            if nm.eq_str(src, "#EXT-X-VERSION") {
+                let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+                it.header.version = .Some(parse_u32_span(src, vsp, ln.line_no)?)
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-BITRATE") {
+                let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+                let br: u64 = parse_u64_span(src, vsp, ln.line_no)?
+                it.pend_bitrate = .Some(br)
+                it.cur_active_bitrate = .Some(br)
+                continue
+            }
+        } else if nlen == 21u64 {
+            if nm.eq_str(src, "#EXT-X-TARGETDURATION") {
+                let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+                it.header.target_duration = parse_u64_span(src, vsp, ln.line_no)?
+                it.header.has_target_duration = true
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-MEDIA-SEQUENCE") {
+                let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+                let seq: u64 = parse_u64_span(src, vsp, ln.line_no)?
+                it.header.media_sequence = seq
+                if !it.seen_any_segment {
+                    let skipped: u64 = match it.header.skip {
+                        .Some(sk) => sk.skipped_segments,
+                        .None => 0u64,
+                    }
+                    if skipped > std.u64.MAX - seq {
+                        fail .IntegerOverflow
+                    }
+                    it.next_msn = seq + skipped
+                }
+                continue
+            }
+            if nm.eq_str(src, "#EXT-X-SERVER-CONTROL") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let sc: ServerControlView = parse_server_control_attrs(src, vsp, ln.line_no)?
+                it.pos = pos
+                it.line_no = line_no
+                it.header.server_control = .Some(sc)
+                return .Some(.ServerControl(sc))
+            }
+        } else if nlen == 11u64 {
+            if nm.eq_str(src, "#EXT-X-PART") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let pv: PartView = parse_part_attrs(src, vsp, ln.line_no)?
+                it.pos = pos
+                it.line_no = line_no
+                return .Some(.Part(pv))
+            }
+            if nm.eq_str(src, "#EXT-X-SKIP") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let sk: SkipView = parse_skip_attrs(src, vsp, ln.line_no)?
+                it.header.skip = .Some(sk)
+                if sk.skipped_segments > std.u64.MAX - it.next_msn {
+                    fail .IntegerOverflow
+                }
+                it.next_msn += sk.skipped_segments
+                it.pos = pos
+                it.line_no = line_no
+                return .Some(.Skip(sk))
+            }
+        } else if nlen == 12u64 {
+            if nm.eq_str(src, "#EXT-X-START") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                it.header.start = .Some(parse_start_attrs(src, vsp, ln.line_no)?)
+                continue
+            }
+        } else if nlen == 15u64 {
+            if nm.eq_str(src, "#EXT-X-PART-INF") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let pi: PartInfView = parse_part_inf_attrs(src, vsp, ln.line_no)?
+                it.pos = pos
+                it.line_no = line_no
+                it.header.part_inf = .Some(pi)
+                return .Some(.PartInf(pi))
+            }
+        } else if nlen == 19u64 {
+            if nm.eq_str(src, "#EXT-X-PRELOAD-HINT") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let ph: PreloadHintView = parse_preload_hint_attrs(src, vsp, ln.line_no)?
+                it.pos = pos
+                it.line_no = line_no
+                return .Some(.PreloadHint(ph))
+            }
+        } else if nlen == 23u64 {
+            if nm.eq_str(src, "#EXT-X-RENDITION-REPORT") {
+                let .Some(vsp) = ln.value else { fail .MissingAttribute { line: ln.line_no } }
+                let rr: RenditionReportView = parse_rendition_report_attrs(src, vsp, ln.line_no)?
+                it.pos = pos
+                it.line_no = line_no
+                return .Some(.RenditionReport(rr))
+            }
+        } else if nlen == 27u64 {
+            if nm.eq_str(src, "#EXT-X-INDEPENDENT-SEGMENTS") {
+                it.header.independent_segments = true
+                continue
+            }
+        } else if nlen == 29u64 {
+            if nm.eq_str(src, "#EXT-X-DISCONTINUITY-SEQUENCE") {
+                let .Some(vsp) = ln.value else { fail .InvalidNumber { offset: nm.end, line: ln.line_no } }
+                let dseq: u64 = parse_u64_span(src, vsp, ln.line_no)?
+                it.header.discontinuity_sequence = dseq
+                if !it.seen_any_segment {
+                    it.cur_disc_seq = dseq
+                }
+                continue
+            }
+        }
+        it.pos = pos
+        it.line_no = line_no
+        return .Some(.Unknown(make_unknown_tag(ln)))
+    }
+}
+
+/// Yield the next `SegmentView` with zero heap allocations, advancing through playlist header
+/// and LL-HLS tags so `it.header()` is complete when `.None` is returned.
+pub fn SegmentIter.next(mut it: SegmentIter) -> Option<SegmentView> fails { HlsError } {
+    loop {
+        let .Some(ev) = it.next_event()? else { return .None }
+        if ev is .Segment(seg) {
+            return .Some(seg)
+        }
+    }
+}

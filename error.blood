@@ -1,0 +1,238 @@
+/// Zero-allocation error taxonomy (`HlsError`), half-open byte `Span`, and
+/// zero-copy byte-slice helpers for RFC 8216 + Low-Latency HLS (`#EXTM3U`).
+///
+/// Every error variant and span type is `@derive(Copy, Eq, Show)` so streaming
+/// parsers and `@budget(max_heap_allocs: 0)` callers remain completely heap-free
+/// on both success and failure paths.
+namespace hls_m3u8
+
+/// All recoverable parsing, validation, and serialization errors for HLS M3U8 playlists.
+@derive(Copy, Eq, Show)
+pub enum HlsError {
+    /// Playlist did not begin with the mandatory `#EXTM3U` tag (after optional UTF-8 BOM).
+    MissingExtM3u
+    /// Attribute list item was missing `=`, had an empty attribute name, or malformed separator.
+    MalformedAttribute { pub offset: u64, pub line: u32 }
+    /// Quoted string attribute value was not terminated by a closing `"` before end of line.
+    UnterminatedQuote { pub offset: u64, pub line: u32 }
+    /// Mandatory attribute required by RFC 8216 or LL-HLS was absent on a tag.
+    MissingAttribute { pub line: u32 }
+    /// Attribute violated RFC 8216 quoting rules (quoted where unquoted required or vice versa).
+    InvalidAttributeQuoting { pub offset: u64, pub line: u32 }
+    /// Attribute value was syntactically or semantically invalid for the tag.
+    InvalidAttributeValue { pub offset: u64, pub line: u32 }
+    /// Integer or floating-point literal was invalid, non-finite, or overflowed.
+    InvalidNumber { pub offset: u64, pub line: u32 }
+    /// Unsigned integer arithmetic overflowed `u64` or target bounds.
+    IntegerOverflow
+    /// Resolution attribute did not match `<width>x<height>` decimal format.
+    InvalidResolution { pub offset: u64, pub line: u32 }
+    /// Byte range value did not match `<length>[@<offset>]` format.
+    InvalidByteRange { pub offset: u64, pub line: u32 }
+    /// Hexadecimal sequence did not begin with `0x`/`0X` or contained non-hex characters.
+    InvalidHexSequence { pub offset: u64, pub line: u32 }
+    /// ISO-8601 / RFC 3339 date-time value was malformed or had an out-of-range calendar field.
+    InvalidDateTime { pub offset: u64, pub line: u32 }
+    /// `#EXTINF` line did not start with a valid non-negative duration.
+    InvalidExtInf { pub offset: u64, pub line: u32 }
+    /// `#EXT-X-STREAM-INF` appeared without a following variant URI line before EOF.
+    MissingVariantUri { pub line: u32 }
+    /// `#EXT-X-MEDIA` violated RFC 8216 constraints (e.g. `URI` on `CLOSED-CAPTIONS`,
+    /// missing `INSTREAM-ID` on `CLOSED-CAPTIONS`, or `FORCED` on non-`SUBTITLES`).
+    InvalidMediaTag { pub line: u32 }
+    /// `#EXT-X-SESSION-DATA` had neither `VALUE` nor `URI`, or specified both.
+    InvalidSessionData { pub line: u32 }
+    /// UTF-8 byte sequence was invalid when materializing owned AST strings.
+    InvalidUtf8 { pub offset: u64 }
+    /// Writer received invalid input (e.g. newline in single-line field, quote in quoted
+    /// attribute, negative or non-finite duration, or conflicting RFC 8216 attributes).
+    InvalidWriterInput
+}
+
+/// Zero-copy half-open byte span `[start, end)` referencing an HLS playlist buffer.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    /// Inclusive starting byte offset.
+    pub start: u64
+    /// Exclusive ending byte offset.
+    pub end: u64
+}
+
+/// Construct an empty `Span` at offset `0`.
+@inline(always)
+pub fn Span.empty() -> Span {
+    Span { start: 0u64, end: 0u64 }
+}
+
+/// Construct a `Span` from `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+/// Byte length of `sp`.
+@inline(always)
+pub fn Span.len(sp: Span) -> u64 {
+    if sp.end > sp.start { sp.end - sp.start } else { 0u64 }
+}
+
+/// True if `sp` covers zero bytes.
+@inline(always)
+pub fn Span.is_empty(sp: Span) -> bool {
+    sp.end <= sp.start
+}
+
+/// Borrow the byte slice covered by `sp` inside `src`.
+@inline(always)
+pub fn Span.slice(sp: Span, src: [u8]) -> [u8] from { src } {
+    let n: u64 = src.len()
+    let s: u64 = if sp.start > n { n } else { sp.start }
+    let e: u64 = if sp.end > n { n } else if sp.end < s { s } else { sp.end }
+    src[s..e]
+}
+
+/// Zero-allocation exact byte equality between `sp.slice(src)` and ASCII/UTF-8 string `lit`.
+@inline(always)
+pub fn Span.eq_str(sp: Span, src: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    let len: u64 = sp.len()
+    if len != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < len {
+        if src[sp.start + i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// True if `sp.slice(src)` starts with byte prefix `lit`.
+@inline(always)
+pub fn Span.starts_with_str(sp: Span, src: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    let blen: u64 = b.len()
+    if sp.len() < blen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < blen {
+        if src[sp.start + i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation byte slice equality.
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation byte slice equality against a string literal.
+@inline(always)
+pub fn slice_eq_str(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    slice_eq(a, b)
+}
+
+/// Zero-allocation prefix check on a byte slice against a string literal.
+@inline(always)
+pub fn slice_starts_with(a: [u8], lit: str) -> bool {
+    let b: [u8] = lit
+    let blen: u64 = b.len()
+    if a.len() < blen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < blen {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Materialize an owned UTF-8 `str` from `src[sp.start..sp.end]`, failing with `HlsError.InvalidUtf8`
+/// if the bytes are not valid UTF-8.
+pub fn span_to_str(src: [u8], sp: Span) -> str fails { HlsError } {
+    let sl: [u8] = sp.slice(src)
+    try {
+        std.bytes.to_str(sl)?
+    } catch {
+        std.Malformed { at } => fail .InvalidUtf8 { offset: sp.start + at },
+    }
+}
+
+/// Check that a byte slice contains valid UTF-8 without allocating.
+pub fn validate_utf8_span(src: [u8], sp: Span) fails { HlsError } {
+    let sl: [u8] = sp.slice(src)
+    let n: u64 = sl.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b0: u8 = sl[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= n {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            let b1: u8 = sl[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= n {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            let b1: u8 = sl[i + 1u64]
+            let b2: u8 = sl[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= n {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            let b1: u8 = sl[i + 1u64]
+            let b2: u8 = sl[i + 2u64]
+            let b3: u8 = sl[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            if b0 == 0xF4u8 && b1 > 0x8Fu8 {
+                fail .InvalidUtf8 { offset: sp.start + i }
+            }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8 { offset: sp.start + i }
+        }
+    }
+}
