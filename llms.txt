@@ -1,0 +1,26 @@
+# hls-m3u8 (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 8216 Apple HLS & Low-Latency HLS (LL-HLS) #EXTM3U Master/Media playlist codec: streaming iterators, attribute parser & M3u8Writer
+
+- Version: v0.1.0
+- Package name: hls_m3u8
+- Install: `blood pkg add github:Blood-Libs/hls-m3u8@v0.1.0 --name hls_m3u8`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/hls-m3u8
+- Docs: https://blood-libs.github.io/hls-m3u8/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.312 ms vs Rust 1.193 ms (3.83x Rust/Blood)
+- WASM32: Blood 0.374 ms vs Rust 1.338 ms
+- Native ELF: Blood 279.5 KiB vs Rust 418.1 KiB (-33%)
+- Peak RSS: Blood 2100 KiB vs Rust 2948 KiB (-29%)
+
+## Modules (5 source files, 5850 LOC, 49 pub fn)
+- `error.blood` (238 LOC, 5 pub fn, 2 pub types)
+- `lexer.blood` (936 LOC, 22 pub fn, 9 pub types)
+- `playlist.blood` (936 LOC, 3 pub fn, 28 pub types)
+- `stream.blood` (1701 LOC, 15 pub fn, 36 pub types)
+- `writer.blood` (916 LOC, 4 pub fn, 1 pub types)
